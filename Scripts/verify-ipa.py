@@ -2,6 +2,7 @@
 """Verify the packaged binary itself, without rewriting Mach-O or Info.plist."""
 import hashlib, json, pathlib, plistlib, re, struct, subprocess, sys, tempfile, zipfile
 ipa = pathlib.Path(sys.argv[1]).resolve()
+expected_sdk = sys.argv[2] if len(sys.argv) > 2 else '26.0'
 project_text = (pathlib.Path(__file__).resolve().parents[1] / 'project.yml').read_text()
 def project_setting(name):
     return re.search(r'^\s*' + name + r':\s*[\"\']?([^\s\"\']+)', project_text, re.M).group(1)
@@ -24,8 +25,8 @@ with zipfile.ZipFile(ipa) as z:
     info=plistlib.loads(z.read(root+'Info.plist'))
     binary=z.read(root+info['CFBundleExecutable'])
     build=macho_build(binary)
-    assert build['platform']==2 and build['sdk']=='26.0' and build['minimumOS']=='17.0', build
-    assert info['MinimumOSVersion']==build['minimumOS'] and info['DTSDKName']=='iphoneos26.0'
+    assert build['platform']==2 and build['sdk']==expected_sdk and build['minimumOS']=='17.0', build
+    assert info['MinimumOSVersion']==build['minimumOS'] and info['DTSDKName']==f'iphoneos{expected_sdk}'
     assert info['CFBundleIdentifier']=='local.xchat.transfer'
     assert info['CFBundleDisplayName']=='WCMigrate' and info['CFBundleName']=='WCMigrate'
     assert info['CFBundleShortVersionString']==project_setting('MARKETING_VERSION') and info['CFBundleVersion']==project_setting('CURRENT_PROJECT_VERSION')

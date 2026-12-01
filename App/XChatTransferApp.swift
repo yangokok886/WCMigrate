@@ -291,7 +291,7 @@ struct InstancesView: View {
         }
         .navigationTitle(selectSource.map { $0 ? "来源应用" : "目标应用" } ?? "应用管理").navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索名称或 Bundle ID")
-        .refreshable { await store.discover() }
+        .refreshable { _ = await store.discover() }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.folder]) { result in
             switch result { case .success(let url): importURL = url; displayName = url.lastPathComponent; metadata = true
             case .failure(let error): store.fail(error) }

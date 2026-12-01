@@ -36,6 +36,17 @@ public enum ApplicationListingPolicy {
         if parts.count == 3 && Array(parts.prefix(2)) == ["System", "Applications"] { return nil }
         return "扩展、后台服务或非应用安装目录"
     }
+    /// Rebind a cached system-app selection to the current data container. iOS may
+    /// assign a different container directory after the app is reinstalled, while
+    /// the installed application identity remains the same.
+    public static func refreshedSelection(_ selection: AppInstance, in discovered: [AppInstance]) -> AppInstance? {
+        guard selection.origin.hasPrefix("系统容器") else { return selection }
+        let matches = discovered.filter {
+            $0.id == selection.id && $0.bundleIdentifier == selection.bundleIdentifier
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
     private static func isApplicationDataRoot(_ path: String) -> Bool {
         guard !path.split(separator: "/").contains("..") else { return false }
         for prefix in ["/private/var/mobile/Containers/Data/Application/", "/var/mobile/Containers/Data/Application/"] where path.hasPrefix(prefix) {

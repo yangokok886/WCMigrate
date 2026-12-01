@@ -118,6 +118,44 @@ final class ConfigurationTests: XCTestCase {
             let copies = try await svc.list(); XCTAssertEqual(copies.count, 1); XCTAssertFalse(copies.contains { $0.instance.bundleIdentifier == "target" })
         }
     }
+    func testRestoringBackupAfterReinstallTargetsNewContainerAndMerges() async throws {
+        let oldRoot = root.appendingPathComponent("old-wechat-container")
+        let oldPreferences = oldRoot.appendingPathComponent("Library/Preferences")
+        try FileManager.default.createDirectory(at: oldPreferences, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: ["plugin": "saved"], format: .binary, options: 0)
+            .write(to: oldPreferences.appendingPathComponent("com.tencent.xin.plist"))
+        let oldApp = AppInstance(id: "com.tencent.xin", displayName: "微信", bundleIdentifier: "com.tencent.xin",
+                                 root: oldRoot, origin: "系统容器 · 应用分类v2")
+        let copyStore = root.appendingPathComponent("reinstall-copies")
+        let prefs = PreferencesService(store: copyStore)
+        let savedCopy = try await prefs.save(instance: oldApp, systemVersion: "test", deviceModel: "test", progress: { _ in })
+        let copy = try XCTUnwrap(savedCopy)
+
+        // Uninstall removes the old container; reinstall creates a new root for the same app identity.
+        try FileManager.default.removeItem(at: oldRoot)
+        let newRoot = root.appendingPathComponent("new-wechat-container")
+        _ = try put("new-wechat-container/Library/Preferences/com.tencent.xin.plist", PropertyListSerialization.data(fromPropertyList: ["plugin": "installed"], format: .binary, options: 0))
+        _ = try put("new-wechat-container/Library/Preferences/target-only.plist", Data("keep".utf8))
+        let currentApp = AppInstance(id: "com.tencent.xin", displayName: "微信", bundleIdentifier: "com.tencent.xin",
+                                     root: newRoot, origin: "系统容器 · 应用分类v2")
+        let rebound = try XCTUnwrap(ApplicationListingPolicy.refreshedSelection(oldApp, in: [currentApp]))
+        XCTAssertEqual(rebound.root, newRoot)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldRoot.path))
+
+        let source = AppInstance(displayName: "本地配置", bundleIdentifier: copy.instance.bundleIdentifier,
+                                 root: copyStore.appendingPathComponent(copy.id.uuidString).appendingPathComponent("payload"), origin: "本地配置")
+        _ = try await DirectMigrationService(store: root.appendingPathComponent("reinstall-tasks")).migrate(
+            source: source, target: rebound,
+            mappings: PreferencesService.restorationMappings(copy, targetPath: "Library/Preferences"),
+            mode: .merge, preferences: prefs, systemVersion: "test", deviceModel: "test",
+            allowOverwrite: true, configurationID: copy.id, progress: { _ in })
+
+        let restored = try Data(contentsOf: newRoot.appendingPathComponent("Library/Preferences/com.tencent.xin.plist"))
+        XCTAssertEqual(try PropertyListSerialization.propertyList(from: restored, options: [], format: nil) as? [String: String], ["plugin": "saved"])
+        XCTAssertEqual(try String(contentsOf: newRoot.appendingPathComponent("Library/Preferences/target-only.plist"), encoding: .utf8), "keep")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldRoot.path))
+    }
+
     func testSinglePlistRestoreDoesNotClearDirectory() async throws {
         let svc = service(); let m = try await svc.importConfiguration(at: plist("plugin.plist"), systemVersion: "test", deviceModel: "test")
         let source = AppInstance(displayName: "config", bundleIdentifier: "config", root: root.appendingPathComponent("copies/" + m.id.uuidString + "/payload"), origin: "test")

@@ -258,7 +258,7 @@ struct MigrationPreview: View {
             Button("开始迁移") { confirm = true }.buttonStyle(PrimaryButton()).disabled(!closedApps || !acceptsOverwrite || store.preview == nil || store.busy)
         } }
         .alert("执行所选文件操作？", isPresented: $confirm) {
-            Button("确认开始迁移", role: .destructive) { store.startMigration(confirmed: true) }; Button("取消", role: .cancel) {}
+            Button("确认开始迁移", role: .destructive) { Task { await store.startMigration(confirmed: true) } }; Button("取消", role: .cancel) {}
         } message: { Text(store.transferMode == .exchange ? "两边所选数据会互换。多组映射中断时可能只完成部分交换，请按任务记录核对。" : (store.keepMigrationSource ? "目标可能部分更新；来源保留。" : "直接移动：来源所选内容将移到目标，来源不再保留。目标可能部分更新，中断后请继续原任务。")) }
     }
 }

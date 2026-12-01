@@ -54,4 +54,37 @@ final class ApplicationListingTests: XCTestCase {
             XCTAssertNil(ApplicationListingPolicy.fallbackIconBundleID(for: id))
         }
     }
+
+    func testRefreshKeepsSelectionAndUpdatesMetadataWhenRootMatches() {
+        let selected = application(root: "/tmp/old-container")
+        var updated = selected
+        updated.version = "2"
+        XCTAssertEqual(ApplicationListingPolicy.refreshedSelection(selected, in: [updated]), updated)
+    }
+
+    func testRefreshRebindsSelectionWhenReinstallChangesContainerUUID() {
+        let old = application(root: "/private/var/mobile/Containers/Data/Application/38C30942-FCBE-4C35-830A-E76EBEF7B9F5")
+        let currentRoot = "/private/var/mobile/Containers/Data/Application/5A1324CF-2984-42E1-BF22-9FE768E66BB4"
+        let current = application(root: currentRoot)
+        XCTAssertEqual(ApplicationListingPolicy.refreshedSelection(old, in: [current]), current)
+        XCTAssertNil(ApplicationListingPolicy.refreshedSelection(old, in: []))
+    }
+
+    func testRefreshDoesNotGuessBetweenDuplicateApplicationIdentities() {
+        let selected = application(root: "/tmp/old-container")
+        let first = application(root: "/tmp/current-one")
+        let second = application(root: "/tmp/current-two")
+        XCTAssertNil(ApplicationListingPolicy.refreshedSelection(selected, in: [first, second]))
+    }
+
+    func testRefreshKeepsImportedFolder() {
+        var selected = application(root: "/tmp/imported-folder")
+        selected.origin = "用户导入 · 身份未验证"
+        XCTAssertEqual(ApplicationListingPolicy.refreshedSelection(selected, in: []), selected)
+    }
+
+    private func application(root: String) -> AppInstance {
+        AppInstance(id: "com.example.app", displayName: "Example", bundleIdentifier: "com.example.app",
+                    root: URL(fileURLWithPath: root, isDirectory: true), origin: "系统容器 · 应用分类v2")
+    }
 }

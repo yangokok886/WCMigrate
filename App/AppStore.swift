@@ -78,7 +78,7 @@ import SQLite3
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         try? (support as NSURL).setResourceValue(true, forKey: .isExcludedFromBackupKey)
         var needsApplicationRefresh = false
-        if let data = try? Data(contentsOf: support.appendingPathComponent("instances.json")), let saved = try? JSONDecoder().decode([AppInstance].self, from: data) { needsApplicationRefresh = saved.contains { $0.origin.hasPrefix("系统容器") && !$0.origin.contains("应用分类v2") }; instances = saved.filter { !$0.origin.hasPrefix("系统容器") || ($0.origin.contains("应用分类v2") && ApplicationListingPolicy.rejection(bundlePath: $0.bundlePath, bundleIdentifier: $0.bundleIdentifier, verifiedContainerIdentifier: $0.verifiedContainerIdentifier, dataContainerPath: $0.root.path) == nil) } }
+        if let data = try? Data(contentsOf: support.appendingPathComponent("instances.json")), let saved = try? JSONDecoder().decode([AppInstance].self, from: data) { needsApplicationRefresh = saved.contains { $0.origin.hasPrefix("系统容器") }; instances = saved.filter { !$0.origin.hasPrefix("系统容器") || ($0.origin.contains("应用分类v2") && ApplicationListingPolicy.rejection(bundlePath: $0.bundlePath, bundleIdentifier: $0.bundleIdentifier, verifiedContainerIdentifier: $0.verifiedContainerIdentifier, dataContainerPath: $0.root.path) == nil) } }
         if !instances.isEmpty { accessMessage = "已载入 \(instances.count) 个应用记录；本次启动尚未复查访问" }
         // iOS can relocate this app's data container after reinstall/update.
         for i in instances.indices where instances[i].origin.hasPrefix("独立测试") {
@@ -225,8 +225,9 @@ import SQLite3
         else { target = instance; mappings = []; if source?.id == instance.id { source = nil; selections = [] } }
     }
     func swap() { preview = nil; let old = source; source = target; target = old; selections = []; mappings = [] }
-    func discover(fullScan: Bool = false) async {
-        guard !scanning, !busy else { return }; scanning = true; defer { scanning = false }
+    @discardableResult
+    func discover(fullScan: Bool = false) async -> Bool {
+        guard !scanning, !busy else { return false }; scanning = true; defer { scanning = false }
         do {
             let found: [AppInstance] = try await withCheckedThrowingContinuation { continuation in
                 discoveryQueue.async {
@@ -245,16 +246,30 @@ import SQLite3
                     } catch { continuation.resume(throwing: error) }
                 }
             }
-            if let source, source.origin.hasPrefix("系统容器"), !found.contains(where: { $0.id == source.id }) {
-                self.source = nil; selections = []; mappings = []; preview = nil
+            let refreshedSource = source.flatMap { ApplicationListingPolicy.refreshedSelection($0, in: found) }
+            let refreshedTarget = target.flatMap { ApplicationListingPolicy.refreshedSelection($0, in: found) }
+            let sourceInvalidated = source != nil && refreshedSource == nil
+            let targetInvalidated = target != nil && refreshedTarget == nil
+            let sourceRootChanged = source.map { old in refreshedSource.map { old.root.standardizedFileURL.path != $0.root.standardizedFileURL.path } ?? false } ?? false
+            let targetRootChanged = target.map { old in refreshedTarget.map { old.root.standardizedFileURL.path != $0.root.standardizedFileURL.path } ?? false } ?? false
+            if sourceInvalidated { selections = [] }
+            if sourceInvalidated || targetInvalidated {
+                mappings = []
+                preview = nil
+                message = "原选应用未被检测到。请重新选择应用并确认迁移映射。"
+            } else if sourceRootChanged || targetRootChanged {
+                // Relative selections/mappings still apply to the same app, but any
+                // path-dependent preview must be rebuilt against its new container.
+                preview = nil
+                message = "已更新应用的数据容器路径，请重新检查迁移预览。"
             }
-            if let target, target.origin.hasPrefix("系统容器"), !found.contains(where: { $0.id == target.id }) {
-                self.target = nil; mappings = []; preview = nil
-            }
+            source = refreshedSource
+            target = refreshedTarget
             instances.removeAll { $0.origin.hasPrefix("系统容器") }; instances.append(contentsOf: found)
             saveInstances(); accessMessage = "已发现 \(found.count) 个应用路径；正在复查数据容器"; audit("容器发现完成 · \(found.count) 个")
             Task { [weak self] in await Task.yield(); await self?.refreshAccessStatus() }
-        } catch { accessMessage = error.localizedDescription; fail(error) }
+            return true
+        } catch { accessMessage = error.localizedDescription; fail(error); return false }
     }
     func addImported(_ url: URL, name: String, bundleID: String) throws {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw TransferError.invalidPath }
@@ -272,6 +287,13 @@ import SQLite3
         if instance.origin.hasPrefix("系统容器") {
             guard XCTContainerBridge.appGroup() != nil else { throw PathDiagnostic("准备应用容器访问", instance.root.path, "缺少可用 App Group。当前签名未授予 Group，或 Group 容器无法打开；请保留有效的 com.apple.security.application-groups entitlement 后重签。") }
             _ = XCTContainerBridge.prepareRead(instance.root.path)
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: instance.root.path)
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+                (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError) {
+                throw PathDiagnostic("检查已选应用容器", instance.root.path,
+                    "\(instance.bundleIdentifier) 的已保存容器目录已不存在。请在应用列表点「检测本机应用」，然后重新选择可用的数据目录并检查迁移映射。")
+            }
         }
         return instance.root
     }
@@ -301,7 +323,8 @@ import SQLite3
         operation = Task {
             defer { busy = false; operationFinished = true; operation = nil }
             do {
-                var app = instance; app.root = try resolveRoot(instance)
+                var app = instance
+                app.root = try resolveRoot(app)
                 let scope = app.root.startAccessingSecurityScopedResource(); defer { if scope { app.root.stopAccessingSecurityScopedResource() } }
                 _ = XCTContainerBridge.prepareRead(app.root.appendingPathComponent("Library").path)
                 _ = XCTContainerBridge.prepareRead(app.root.appendingPathComponent(configurationPath).path)
@@ -339,6 +362,10 @@ import SQLite3
     }
     func prepareMigration() async {
         guard !busy, !scanning else { return }
+        if source?.origin.hasPrefix("系统容器") == true || target?.origin.hasPrefix("系统容器") == true {
+            guard await discover() else { return }
+        }
+        guard !busy, !scanning else { return }
         busy = true; preview = nil; defer { busy = false }
         do {
             audit("检查映射 · 模式=\(transferMode.rawValue) · \(mappings.map { $0.source + " → " + $0.target }.joined(separator: "; "))")
@@ -348,8 +375,15 @@ import SQLite3
             preview = try await migration.preview(source: s, target: t, mappings: mappings, mode: transferMode, keepSource: keepMigrationSource, detailed: false)
         } catch { fail(error) }
     }
-    func startMigration(confirmed: Bool) {
+    func startMigration(confirmed: Bool) async {
         guard confirmed, !busy, !renaming, !scanning, preview != nil else { return }
+        if source?.origin.hasPrefix("系统容器") == true || target?.origin.hasPrefix("系统容器") == true {
+            guard await discover() else { return }
+            // A changed data container invalidates the previous path-based preview.
+            // Re-preview before allowing the user-confirmed migration to proceed.
+            guard preview != nil else { return }
+        }
+        guard !busy, !renaming, !scanning, preview != nil else { return }
         estimate.reset(); busy = true; operationFinished = false; operationSucceeded = false; operationIsMigration = true; operationIsConfigurationRestore = false
         progress = BackupProgress("准备直接迁移", 0, 0, 0)
         let selectedMappings = mappings
@@ -532,8 +566,18 @@ import SQLite3
             await refreshRecords(); message = "配置已导入，可选择应用执行替换或合并。"
         } catch { fail(error) }
     }
-    func applyConfiguration(_ copy: BackupManifest, to instance: AppInstance, mode: TransferMode) {
+    func applyConfiguration(_ copy: BackupManifest, to instance: AppInstance, mode: TransferMode) async {
         guard !busy, !renaming, mode != .exchange else { return }
+        var selectedInstance = instance
+        if instance.origin.hasPrefix("系统容器") {
+            guard await discover() else { return }
+            guard let current = ApplicationListingPolicy.refreshedSelection(instance, in: instances) else {
+                fail(PathDiagnostic("刷新配置目标", instance.root.path, "未找到当前安装的同一应用。请重新检测应用并选择一个可用目标。"))
+                return
+            }
+            selectedInstance = current
+        }
+        guard !busy, !renaming else { return }
         estimate.reset(); busy = true; operationFinished = false; operationSucceeded = false; operationIsMigration = false; operationIsConfigurationRestore = false
         operationIsConfigurationRestore = true
         progress = BackupProgress("校验并应用配置", 0, copy.files.count, 0)
@@ -543,7 +587,11 @@ import SQLite3
                 try await preferences.verify(copy)
                 let root = preferencesURL.appendingPathComponent(copy.id.uuidString).appendingPathComponent("payload")
                 var configSource = AppInstance(displayName: "本地配置 · " + copy.instance.displayName, bundleIdentifier: copy.instance.bundleIdentifier, root: root, origin: "本地配置")
-                var app = instance; app.root = try resolveRoot(instance)
+                // The detail screen can retain an AppInstance selected before a
+                // reinstall. Prefer the latest discovered record for the same app
+                // identity so restore writes into the current container.
+                var app = selectedInstance
+                app.root = try resolveRoot(app)
                 let scope = app.root.startAccessingSecurityScopedResource(); defer { if scope { app.root.stopAccessingSecurityScopedResource() } }
                 if configSource.bundleIdentifier == "导入配置" {
                     let known = Set(instances.map(\.bundleIdentifier) + ["com.tencent.xin", "com.tencent.qy.xin"])

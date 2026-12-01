@@ -1,6 +1,6 @@
 # WCMigrate
 
-适配 **iOS 26.0–27.3** 的原生应用沙盒数据迁移工具，主要用于微信及其多开应用。版本 **1.0.3**，支持 iPhone / iPad。27.3 的 LaunchServices 布局已加入适配；该系统版本尚未在 WCMigrate 真机验证。
+适配 **iOS 26.0–27.3** 的原生应用沙盒数据迁移工具，主要用于微信及其多开应用。当前版本 **1.0.4（Build 29）**，支持 iPhone / iPad。27.3 的 LaunchServices 布局已加入适配；该系统版本尚未在 WCMigrate 真机验证。1.0.4 修复应用卸载重装后数据容器 UUID 改变，导致旧配置备份无法合并还原的问题：恢复前重新发现应用，并按 Bundle ID 绑定当前容器。
 
 [TG频道](https://t.me/xxuegao6) · [GitHub](https://github.com/yangokok886/WCMigrate) · [GPL-3.0-or-later](LICENSE)
 
@@ -18,7 +18,7 @@
 - **转换**：两边所选路径互换；目标不存在时移动到目标。使用同文件系统原子交换或排他移动。
 - **合并**：应用1覆盖到应用2，同名直接替换，应用2独有内容保留；可选保留来源，关闭后直接移动。
 - 插件配置独立手动备份，默认选择 `Library/Preferences`，支持递归“仅备份 plist 文件”。不会自动备份几十GB聊天数据，配置备份也不是迁移前置条件。
-- 配置支持ZIP分享、plist/ZIP导入，以及对指定应用执行配置替换或合并。
+- 配置支持ZIP分享、plist/ZIP导入，以及对指定应用执行配置替换或合并。备份关联应用身份而非旧数据容器 UUID；微信重装后重新检测应用，可将原备份合并到新容器。
 - 操作期间屏幕常亮，显示进度、估算剩余时间和“请勿离开当前页面”。
 - 新任务持久化检查点；中断后可在迁移记录或未完成配置备份中检查并继续。长诊断支持分页阅读、全文复制与分享。
 
@@ -26,7 +26,7 @@
 
 ## 使用边界
 
-操作前退出被操作的应用，WCMigrate 保持前台。暂存到 WCMigrate 独立文件夹时，只需退出外部应用；不会替换 WCMigrate 活动数据。替换会删除所选目标范围内的多余文件，转换会改变两边内容；没有整任务回滚。恢复会校验来源、目标和已完成结果，发现外部变更或未知状态会停止。未完成单文件重新传输，不是字节偏移续传，也不保证任意掉电或存储故障均能恢复。旧版任务没有完整恢复计划。
+操作前退出被操作的应用，WCMigrate 保持前台。暂存到 WCMigrate 独立文件夹时，只需退出外部应用；不会替换 WCMigrate 活动数据。替换会删除所选目标范围内的多余文件，转换会改变两边内容；没有整任务回滚。配置恢复会重新发现系统应用，并按应用 Bundle ID 定位当前数据容器；普通迁移的中断续传仍校验原任务路径，不会把部分完成的任务重定向到重装后的容器。恢复会校验来源、目标和已完成结果，发现外部变更或未知状态会停止。未完成单文件重新传输，不是字节偏移续传，也不保证任意掉电或存储故障均能恢复。旧版任务没有完整恢复计划。
 
 文件合并不是SQLite聊天记录行级合并；文件校验通过不代表微信账号、密钥、数据库版本与媒体索引兼容。Keychain与登录态不迁移。系统权限和签名影响容器与图标读取，不能保证每个应用均可访问。支持系统范围不等于每个小版本已完成真机验证。
 
@@ -45,16 +45,24 @@ xcodebuild -project XChatTransfer.xcodeproj -scheme XChatTransfer \
 ./Scripts/test-archive.sh
 ```
 
+使用本机 Xcode 27.2 / iOS SDK 27.2 构建（无需切换全局 Xcode；设置自己的签名后可按需调整构建脚本）：
+
+```sh
+./Scripts/build-sdk27.sh
+python3 Scripts/verify-ipa.py build/WCMigrate-1.0.4-sdk27.2-adhoc.ipa 27.2
+./Scripts/package-source.sh
+```
+
 独立SDK26与Xcode16.2宿主的隔离构建（需要macOS、XcodeGen、网络下载Swift6.2及足够磁盘空间）：
 
 ```sh
 SDK26='/absolute/path/iPhoneOS26.0.sdk' \
 XCODE_SOURCE='/Applications/Xcode.app' ./Scripts/build-sdk26.sh
-python3 Scripts/verify-ipa.py build/WCMigrate-1.0.3-sdk26-adhoc.ipa
+python3 Scripts/verify-ipa.py build/WCMigrate-1.0.4-sdk26-adhoc.ipa
 ./Scripts/package-source.sh
 ```
 
-脚本仅在项目build目录准备工具，不更改全局xcode-select或覆盖原始SDK。源码不包含Apple SDK、Xcode或Swift工具链。详见 [测试说明](Docs/TEST_MATRIX.md)、[构建验收](Docs/BUILD_VERIFICATION.md)。
+脚本仅在项目build目录准备工具，不更改全局xcode-select或覆盖原始SDK。源码不包含Apple SDK、Xcode或Swift工具链。源码发布包由 `./Scripts/package-source.sh` 生成到 `build/WCMigrate-1.0.4-source.zip`。详见 [测试说明](Docs/TEST_MATRIX.md)、[构建验收](Docs/BUILD_VERIFICATION.md) 和 [1.0.4 更新记录](CHANGELOG.md)。
 
 ## 许可证与逐项致谢
 

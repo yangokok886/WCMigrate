@@ -155,7 +155,7 @@ struct ApplyConfigurationView: View {
         .safeAreaInset(edge: .bottom) { BottomAction { Button(mode.title + "配置") { confirm = true }.buttonStyle(PrimaryButton()).disabled(application == nil || store.busy) } }
         .sheet(isPresented: $pickApplication) { NavigationStack { InstancesView(onSelect: { application = $0 }).toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { pickApplication = false } } } }.environmentObject(store) }
         .alert("确认目标应用已退出并执行" + mode.title + "？", isPresented: $confirm) {
-            Button("确认" + mode.title + "配置", role: .destructive) { if let application { store.applyConfiguration(copy, to: application, mode: mode) } }
+            Button("确认" + mode.title + "配置", role: .destructive) { if let application { Task { await store.applyConfiguration(copy, to: application, mode: mode) } } }
             Button("取消", role: .cancel) {}
         }
     }
@@ -261,7 +261,7 @@ struct SettingsView: View {
                 SettingsValueRow(title: "容器状态", icon: "checkmark.shield", value: store.accessMessage, detail: true)
             }
             Section("关于 WCMigrate") {
-                    SettingsValueRow(title: "版本号", icon: "info.circle", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.3")
+                    SettingsValueRow(title: "版本号", icon: "info.circle", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.4")
                 SettingsValueRow(title: "作者", icon: "person.crop.circle", value: "Xuegao")
                 Link(destination: URL(string: "https://t.me/xxuegao6")!) {
                     HStack { SettingsRowLabel(title: "TG频道", icon: "paperplane"); Spacer(); Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(Color.secondary) }

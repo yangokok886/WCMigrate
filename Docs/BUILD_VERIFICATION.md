@@ -46,7 +46,7 @@ Scripts/test-launchservices.sh 启用 WQ_LS_TESTING，全部解析回归通过�
 构建命令：
 
 ```sh
-SDK26='/Users/xuegao/Downloads/ClassDump-com.phoenix.video😡-1792882659/SDKDownloads/iOS-SDKs-26/iPhoneOS26.0.sdk' IPA_OUTPUT="$PWD/build/WCMigrate-1.0.2-app-list-fix.ipa" Scripts/build-sdk26.sh
+SDK26='/absolute/path/iPhoneOS26.0.sdk' IPA_OUTPUT="$PWD/build/WCMigrate-1.0.2-app-list-fix.ipa" Scripts/build-sdk26.sh
 ```
 
 Mach-O：arm64、iOS 真机平台 2、SDK26.0、最低系统17.0；无扩展；ZIP 完整性及 adhoc 签名验证通过。未包含 provisioning profile，需要重新签名安装；未进行用户设备上的安装和运行验证。合成数据库测试不等于用户原始数据库验证。
@@ -61,3 +61,42 @@ IPA SHA256：01659894d46364dc9a7d4e33b141143580b838a245533ee03c18201615ca8ce6。
 本次保留安装包身份冲突、隐藏标签、扩展与服务的显式排除。安装路径缺失时，允许通过 WQAccess 确认标识并取得授权的顶层 Application/UUID 数据容器作为第三方应用候选；不接受 PluginKitPlugin、InternalDaemon、嵌套目录或身份不匹配。Apple 系统容器缺少安装信息时仅保留明确列出的常用用户应用。第三方 Application 类容器仍可能包含未标记的辅助应用，这种备用分类不等于安装包 APPL 元数据验证。身份来源不使用未知布局推断的 Bundle ID。
 
 将分类缓存升级为 v2，保存已确认的容器标识；旧 v1 缓存触发重新发现，避免重启后再次过滤无安装路径的应用。新增发现汇总日志，分别记录候选数、身份授权确认数和缺少安装路径数。补充无安装路径的微信/多开、系统组件排除、身份不匹配、扩展路径、缓存兼容回归测试。Swift 测试共129项，跳过1项，失败0项。用户设备的最终应用数量仍待重新安装验证。
+
+
+## 2026-11-15：持久工具与构建缓存分离
+
+- 复用的隔离 Xcode 宿主现在位于 `.tooling/XcodeHost.app`。
+- Swift 6.2 / Clang 17 位于 `.tooling/toolchains/swift-6.2.xctoolchain`。
+- 原有本地宿主、已解出的工具链通过移动复用，没有重新下载；独立 iPhoneOS26.0.sdk 仍使用原路径的符号链接。
+- `prepare-sdk26.sh` 优先复用宿主已有的 SDK 链接。安装完成且编译器可运行后，删除下载的 Swift pkg 和临时解包副本。
+- `build-sdk26.sh` 使用上述持久路径，继续复用唯一的 `build/sdk26-device` 真机构建目录。源码变化时仍需正常增量编译。
+- 在项目根目录执行 `./Scripts/build-sdk26.sh` 即可使用已准备好的本地环境；首次准备新环境时仍需设置 `SDK26`，必要时设置 `XCODE_SOURCE`。
+- 执行 `./Scripts/clean-build-cache.sh` 清理旧 DerivedData、旧模拟器产物、xcresult 和 Swift Package 构建缓存。保留 `.tooling`、当前真机构建目录、IPA、日志、截图和诊断证据。执行前应结束本项目正在运行的构建或测试。
+- 不要删除 `.tooling`，否则后续需要重新准备构建宿主和工具链。脚本不会修改全局 xcode-select 或系统安装的 SDK。
+
+本次验证：shell 语法检查通过；准备脚本连续运行两次，无下载；迁移后的宿主 `xcodebuild -showBuildSettings` 确认为 iphoneos26.0、最低 iOS 17.0、Bundle ID `local.xchat.transfer`。本次未重新编译或发布 IPA。
+
+
+## 2026-11-15 · Native Xcode 27.2 / SDK 27.2 trial
+
+- Built successfully using `/Applications/Xcode.app/Contents/Developer`, Xcode 27.2 (27B52), Apple Swift 6.4.2 and Apple clang 21.0.0. No standalone toolchain or SDK26 host was used.
+- SDK: `/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.2.sdk`.
+- Compiler/linker directory: `/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin` (`swiftc`, `clang`, `ld`). Compile and link commands in `build/sdk27.2/first-build.log` select this SDK.
+- Reproduce: `./Scripts/build-sdk27.sh`. Only this process uses `DEVELOPER_DIR`; global xcode-select remains unchanged.
+- Output: `build/WCMigrate-1.0.3-sdk27.2-adhoc.ipa` (1,984,203 bytes).
+- SHA-256: `fea9de6367894896bd762a49a087b539968adef4362c28e015dc09609c2f00c6`.
+- Actual Mach-O LC_BUILD_VERSION: platform IOS, SDK 27.2, minimum 17.0, arm64, linker 27106.1. Info.plist matches; version 1.0.3 / build 27; bundle ID and application-group entitlement unchanged. No app extensions.
+- IPA ZIP integrity and ad-hoc codesign verification passed. No provisioning profile; ordinary installation requires re-signing. Device installation, launch, UI appearance and migration runtime have not been tested.
+- First complete build: `build/sdk27.2/first-build.log`; final reproducible build: `build/sdk27.2/final-build.log`; verification: `build/sdk27.2/ipa-verification.json`.
+- Nonblocking diagnostics include existing Swift weak-capture warnings, MD5 deprecation (account directory matching), an unrelated malformed user toolchain entry, and skipped AppIntents metadata extraction. No source changes were needed for SDK27.2 compilation.
+- Added `Scripts/build-sdk27.sh`; `Scripts/verify-ipa.py` accepts an optional expected SDK version, retaining 26.0 as its default.
+
+
+## 1.0.4（Build 29）· 重装后配置恢复修复
+
+- 修复场景：微信备份配置后卸载并重装，系统为新安装分配了不同的数据容器 UUID；旧逻辑继续使用缓存的旧容器路径，导致迁移/合并恢复报错。现在启动、迁移预览/确认及配置还原前重新发现应用，按稳定的 Bundle ID 绑定当前数据容器。
+- 预览与安全边界：目标容器路径变化会清除路径相关预览，要求重新检查；中断任务续传仍要求原任务目录完全匹配，不自动切换容器。
+- 回归验证：`ApplicationListingTests` 11 项和 `ConfigurationTests` 14 项通过（25 项，0 失败）。新增测试删除旧微信容器、创建同一应用身份的新容器，再验证合并还原写入新容器且保留目标独有文件。该测试验证应用逻辑，不替代真机微信兼容性测试。
+- 构建：Xcode 27.2（27B52）、Apple Swift 6.4.2、iOS SDK 27.2；arm64、iOS 最低版本 17.0、Bundle ID `local.xchat.transfer`。
+- IPA：`Releases/WCMigrate-1.0.4-build29-reinstall-container-fix-sdk27.2-adhoc.ipa`（1,992,704 bytes）。SHA-256：`41a8432134e64d2b57826022d7396897e26a69bec74128156fb8656ec1362dc3`。ZIP 完整性及 ad-hoc 签名检查通过；未包含 provisioning profile，真机安装、运行及微信数据兼容性尚未验证。
+- 重建：`./Scripts/build-sdk27.sh`；验证：`python3 Scripts/verify-ipa.py Releases/WCMigrate-1.0.4-build29-reinstall-container-fix-sdk27.2-adhoc.ipa 27.2`；源码包：`./Scripts/package-source.sh`。
