@@ -1,6 +1,6 @@
 # WCMigrate
 
-适配 **iOS 26.0–27.3** 的原生应用沙盒数据迁移工具，主要用于微信及其多开应用。当前版本 **1.0.4（Build 29）**，支持 iPhone / iPad。27.3 的 LaunchServices 布局已加入适配；该系统版本尚未在 WCMigrate 真机验证。1.0.4 修复应用卸载重装后数据容器 UUID 改变，导致旧配置备份无法合并还原的问题：恢复前重新发现应用，并按 Bundle ID 绑定当前容器。
+适配 **iOS 26.0–27.3** 的原生应用沙盒数据迁移工具，主要用于微信及其多开应用。当前版本 **1.0.5（Build 32）**，支持 iPhone / iPad。27.3 的 LaunchServices 布局已加入适配；该系统版本尚未在 WCMigrate 真机验证。1.0.5 修复大目录暂存时被 50,000 项限制拦截，以及重装微信后选择器仍使用旧容器路径的问题：替换/直接移动模式不再保留全量目录清单；每次打开应用选择器都重新扫描，并在迁回前再次按应用身份更新目标容器。
 
 [TG频道](https://t.me/xxuegao6) · [GitHub](https://github.com/yangokok886/WCMigrate) · [GPL-3.0-or-later](LICENSE)
 
@@ -45,11 +45,12 @@ xcodebuild -project XChatTransfer.xcodeproj -scheme XChatTransfer \
 ./Scripts/test-archive.sh
 ```
 
-使用本机 Xcode 27.2 / iOS SDK 27.2 构建（无需切换全局 Xcode；设置自己的签名后可按需调整构建脚本）：
+使用本机 Xcode 的 iOS SDK 构建（本次发布使用 Xcode 27.3 / iOS SDK 27.3，无需切换全局 Xcode；设置自己的签名后可按需调整构建脚本）：
 
 ```sh
+# 使用当前 Xcode 的 iOS SDK（本次发布为 27.3）；可用 SDK_VERSION 指定已安装版本。
 ./Scripts/build-sdk27.sh
-python3 Scripts/verify-ipa.py build/WCMigrate-1.0.4-sdk27.2-adhoc.ipa 27.2
+python3 Scripts/verify-ipa.py build/WCMigrate-1.0.5-sdk27.3-adhoc.ipa 27.3
 ./Scripts/package-source.sh
 ```
 
@@ -58,11 +59,11 @@ python3 Scripts/verify-ipa.py build/WCMigrate-1.0.4-sdk27.2-adhoc.ipa 27.2
 ```sh
 SDK26='/absolute/path/iPhoneOS26.0.sdk' \
 XCODE_SOURCE='/Applications/Xcode.app' ./Scripts/build-sdk26.sh
-python3 Scripts/verify-ipa.py build/WCMigrate-1.0.4-sdk26-adhoc.ipa
+python3 Scripts/verify-ipa.py build/WCMigrate-1.0.5-sdk26-adhoc.ipa
 ./Scripts/package-source.sh
 ```
 
-脚本仅在项目build目录准备工具，不更改全局xcode-select或覆盖原始SDK。源码不包含Apple SDK、Xcode或Swift工具链。源码发布包由 `./Scripts/package-source.sh` 生成到 `build/WCMigrate-1.0.4-source.zip`。详见 [测试说明](Docs/TEST_MATRIX.md)、[构建验收](Docs/BUILD_VERIFICATION.md) 和 [1.0.4 更新记录](CHANGELOG.md)。
+脚本仅在项目build目录准备工具，不更改全局xcode-select或覆盖原始SDK。源码不包含Apple SDK、Xcode或Swift工具链。源码发布包由 `./Scripts/package-source.sh` 生成到 `build/WCMigrate-1.0.5-source.zip`。详见 [测试说明](Docs/TEST_MATRIX.md)、[构建验收](Docs/BUILD_VERIFICATION.md) 和 [1.0.5 更新记录](CHANGELOG.md)。
 
 ## 许可证与逐项致谢
 

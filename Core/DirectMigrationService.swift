@@ -453,9 +453,14 @@ public actor DirectMigrationService {
             let retainTargetItems = !lightweightMove && (mode != .replace || s.isComplete)
             let t = try scan(target, m.target, retainItems: retainTargetItems)
             guard !s.items.isEmpty else { throw TransferError.invalidPath }
-            if !s.isComplete && mode != .replace {
+            // Atomic directory exchange does not need a per-entry manifest: the
+            // whole selected root is moved/swapped in one filesystem operation,
+            // while streamed counts and totals verify the result. Keep the bounded
+            // inventory restriction only for merge, whose per-path conflict logic
+            // genuinely requires each entry to remain addressable in memory.
+            if !s.isComplete && mode == .merge {
                 throw PathDiagnostic("统计所选目录", source.root.appendingPathComponent(m.source).path,
-                                     "所选目录超过 50,000 项；合并和复杂转换需要逐项保留目录清单，已停止以避免内存压力。请改用替换模式或缩小选择范围。")
+                                     "所选目录超过 50,000 项；合并模式需要逐项保留目录清单，已停止以避免内存压力。可使用暂存/直接移动，或缩小选择范围后再合并。")
             }
             if lightweightMove || !s.isComplete {
                 total += s.fileBytes; largest = max(largest, s.largestFile)

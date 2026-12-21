@@ -185,7 +185,7 @@ struct StagedDataDetail: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("删除", systemImage: "trash", role: .destructive) { deleteConfirm = true }.disabled(store.busy || store.scanning) } }
             .sheet(isPresented: $picker) { StagingApplicationPicker { target = $0; picker = false } }
             .alert("将暂存数据迁回所选应用？", isPresented: $confirm) {
-                Button("开始迁回", role: .destructive) { if let record, let target { store.returnStagedData(record, to: target) } }
+                Button("开始迁回", role: .destructive) { if let record, let target { Task { await store.returnStagedData(record, to: target) } } }
                 Button("取消", role: .cancel) {}
             } message: { Text("所选路径与目标互换。目标原有内容移入暂存区。操作中不要打开目标应用；中断后从此记录继续。") }
             .alert("删除暂存记录？", isPresented: $deleteConfirm) {
@@ -200,6 +200,8 @@ struct StagingApplicationPicker: View {
     @Environment(\.dismiss) private var dismiss
     var select: (AppInstance) -> Void
     @State private var search = ""
+    @State private var scanComplete = false
+    @State private var scanSucceeded = false
     private var apps: [AppInstance] {
         AppInstance.prioritized(store.instances.filter { app in
             let path = app.root.resolvingSymlinksInPath().path
@@ -212,13 +214,29 @@ struct StagingApplicationPicker: View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(apps) { app in Button { select(app) } label: { InstanceRow(instance: app) }.buttonStyle(.plain) }
-                    if apps.isEmpty { Text("没有可选应用，请检测本机应用。").foregroundStyle(.secondary) }
+                    if !scanComplete || store.scanning {
+                        HStack(spacing: 10) { ProgressView(); Text("正在重新检测本机应用…").foregroundStyle(.secondary) }
+                    } else if scanSucceeded {
+                        ForEach(apps) { app in Button { select(app) } label: { InstanceRow(instance: app) }.buttonStyle(.plain) }
+                        if apps.isEmpty { Text("没有可选应用。").foregroundStyle(.secondary) }
+                    } else {
+                        Text("检测未完成，请重试；当前不显示缓存的应用列表。").foregroundStyle(.secondary)
+                    }
                 }
-                Section { Button(store.scanning ? "正在检测…" : "检测本机应用") { Task { await store.discover() } }.disabled(store.scanning || store.busy) }
+                Section {
+                    Button(store.scanning ? "正在检测…" : "重新检测应用") {
+                        scanComplete = false
+                        Task { scanSucceeded = await store.discover(); scanComplete = true }
+                    }.disabled(store.scanning || store.busy)
+                }
             }.navigationTitle("选择应用").navigationBarTitleDisplayMode(.inline)
                 .searchable(text: $search, prompt: "名称或 Bundle ID")
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+                .task {
+                    scanComplete = false
+                    scanSucceeded = await store.discover()
+                    scanComplete = true
+                }
         }
     }
 }

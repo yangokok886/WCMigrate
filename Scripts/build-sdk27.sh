@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-SDK_VERSION=27.2
-OUT="$ROOT/build/sdk27.2"
+SDK_VERSION="${SDK_VERSION:-$(xcrun --sdk iphoneos --show-sdk-version)}"
+OUT="$ROOT/build/sdk$SDK_VERSION"
 mkdir -p "$OUT"
 LOG="$OUT/build-$(date +%Y%m%d-%H%M%S).log"
 xcrun --sdk "iphoneos$SDK_VERSION" --show-sdk-path > "$OUT/sdk-path.txt"

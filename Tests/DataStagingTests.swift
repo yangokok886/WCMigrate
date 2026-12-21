@@ -57,6 +57,22 @@ final class DataStagingTests: XCTestCase {
         do { try await service.beginReturn(record.id, target: target); XCTFail("must not restore target leftovers as original chats") } catch {}
     }
 
+    func testStagingMovesDirectoryWithMoreThanFiftyThousandEntries() async throws {
+        let source = try app("LargeWeChat")
+        let documents = source.root.appendingPathComponent("Documents")
+        // Cross the former 50,000-entry rejection threshold. Empty files keep
+        // this regression focused on inventory retention and atomic staging.
+        for index in 0..<50_001 {
+            XCTAssertTrue(FileManager.default.createFile(atPath: documents.appendingPathComponent("item-\(index).dat").path, contents: Data()))
+        }
+        let record = try await service.create(source: source, selections: ["Documents"])
+        let receipt = try await run(record.id)
+        XCTAssertEqual(receipt.state, "filesVerified")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: documents.path))
+        let staged = try await service.application(for: record.id)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staged.root.appendingPathComponent("Documents").path).count, 50_003)
+    }
+
     func testCorruptStagingRecordDoesNotHideHealthyRecords() async throws {
         let first = try app("Healthy")
         let second = try app("Broken")

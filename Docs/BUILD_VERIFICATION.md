@@ -100,3 +100,14 @@ IPA SHA256：01659894d46364dc9a7d4e33b141143580b838a245533ee03c18201615ca8ce6。
 - 构建：Xcode 27.2（27B52）、Apple Swift 6.4.2、iOS SDK 27.2；arm64、iOS 最低版本 17.0、Bundle ID `local.xchat.transfer`。
 - IPA：`Releases/WCMigrate-1.0.4-build29-reinstall-container-fix-sdk27.2-adhoc.ipa`（1,992,704 bytes）。SHA-256：`41a8432134e64d2b57826022d7396897e26a69bec74128156fb8656ec1362dc3`。ZIP 完整性及 ad-hoc 签名检查通过；未包含 provisioning profile，真机安装、运行及微信数据兼容性尚未验证。
 - 重建：`./Scripts/build-sdk27.sh`；验证：`python3 Scripts/verify-ipa.py Releases/WCMigrate-1.0.4-build29-reinstall-container-fix-sdk27.2-adhoc.ipa 27.2`；源码包：`./Scripts/package-source.sh`。
+
+
+## 1.0.5（Build 32）· 2026-12-21
+
+- 变更：大目录的替换/直接移动和暂存不再被 50,000 项清单上限拦截；合并仍保留清单上限。每次打开暂存应用选择器重新扫描，迁回前按已核验的应用身份再次绑定当前容器。
+- 定向回归：`ApplicationListingTests.testRefreshRebindsSelectionWhenReinstallChangesContainerUUID` 和 `DataStagingTests.testStagingMovesDirectoryWithMoreThanFiftyThousandEntries` 通过，2 项、0 失败。后者实际创建 50,001 个额外文件，确认目录移动成功且内容数量正确。日志：`build/release-1.0.5-regression.log`。
+- 测试范围：本次运行上述两项定向回归，未重跑完整套件；此前完整 `DataStagingTests` 运行曾有 4 项 `invalidPath` 失败，尚未解决，不能将本次结果视为完整套件通过。
+- 构建：Xcode 27.3（27C47）、iOS SDK 27.3，Release、arm64、最低 iOS 17.0；`CFBundleShortVersionString=1.0.5`、`CFBundleVersion=32`。`./Scripts/build-sdk27.sh` 现在默认读取当前 Xcode 的 iOS SDK，可用 `SDK_VERSION` 指定已安装版本。
+- IPA：`build/WCMigrate-1.0.5-sdk27.3-adhoc.ipa`，2,001,276 bytes；SHA-256：`6c963078df7937c77734159ad4e430bafff4c236bfb1fb520432e4b2c7db4fa0`。ZIP 完整性、Mach-O/Info.plist 一致性、ad-hoc 签名与 entitlement 检查通过。日志：`build/sdk27.3/final-build.log`；验包报告：`build/sdk27.3/ipa-verification.json`。
+- 复现：`./Scripts/build-sdk27.sh`；`python3 Scripts/verify-ipa.py build/WCMigrate-1.0.5-sdk27.3-adhoc.ipa 27.3`；`./Scripts/package-source.sh`。
+- 未包含 provisioning profile，普通真机安装需重新签名；尚未完成真机安装、启动、微信数据迁回和 iOS 27.3 运行验证。

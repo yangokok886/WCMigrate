@@ -442,10 +442,24 @@ import SQLite3
                 systemVersion: UIDevice.current.systemVersion, deviceModel: UIDevice.current.model, diagnostic: self.stagingDiagnostic(), progress: self.stagingProgress())
         }
     }
-    func returnStagedData(_ record: StagedData, to application: AppInstance) {
+    func returnStagedData(_ record: StagedData, to application: AppInstance) async {
+        guard !busy, !scanning, !renaming else { return }
+        // A reinstall changes the app-data container UUID. Refresh by verified
+        // app identity before resolving the saved selection, otherwise a valid
+        // WeChat install is rejected because the picker handed us a stale root.
+        var selectedTarget = application
+        if application.origin.hasPrefix("系统容器") {
+            guard await discover() else { return }
+            guard let current = ApplicationListingPolicy.refreshedSelection(application, in: instances) else {
+                fail(PathDiagnostic("刷新暂存迁回目标", application.root.path,
+                    "未找到当前安装的同一应用。请重新检测本机应用并选择当前的数据目录；未写入任何文件。"))
+                return
+            }
+            selectedTarget = current
+        }
         guard !busy, !scanning, !renaming else { return }
         runStaging(title: "数据迁回") {
-            var target = application; target.root = try self.resolveRoot(target)
+            var target = selectedTarget; target.root = try self.resolveRoot(target)
             let scoped = target.root.startAccessingSecurityScopedResource()
             defer { if scoped { target.root.stopAccessingSecurityScopedResource() } }
             let source = try await self.staging.application(for: record.id)
