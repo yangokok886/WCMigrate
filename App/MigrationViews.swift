@@ -224,8 +224,6 @@ struct MappingView: View {
 }
 struct MigrationPreview: View {
     @EnvironmentObject var store: AppStore
-    @State private var closedApps = false
-    @State private var acceptsOverwrite = false
     @State private var confirm = false
     var body: some View {
         Screen(bottomPadding: 90) {
@@ -247,19 +245,21 @@ struct MigrationPreview: View {
                 Panel {
                     Text("覆盖前确认").font(.subheadline.weight(.semibold))
                     Text(plan.mode.explanation(keepSource: plan.preservesSource) + " 已执行的操作不能自动整任务回滚；文件完成不保证应用内数据兼容。").font(.caption).foregroundStyle(.secondary)
-                    Toggle("两个应用均已退出", isOn: $closedApps).font(.subheadline)
-                    Toggle("确认执行所选操作", isOn: $acceptsOverwrite).font(.subheadline)
                 }
                 Text(plan.mode == .exchange ? "转换用同文件系统原子交换，每组映射分别执行；若目标不存在则移动到目标。系统不支持时终止，不降级为全量复制。" : !plan.preservesSource ? "关闭保留原文件：使用同文件系统直接移动；替换清除目标原内容，合并保留目标独有内容。中断后可从迁移记录继续。" : "文件以单个临时文件写入、校验后覆盖；需要最大单文件及目标增长的空间。").font(.caption).foregroundStyle(.secondary)
             } else { ContentUnavailableView("请重新检查目录", systemImage: "folder", description: Text("任务已执行或选择发生变化。")) }
         }
         .navigationTitle("确认迁移").navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) { BottomAction {
-            Button("开始迁移") { confirm = true }.buttonStyle(PrimaryButton()).disabled(!closedApps || !acceptsOverwrite || store.preview == nil || store.busy)
+            Button("开始迁移") { confirm = true }.buttonStyle(PrimaryButton()).disabled(store.preview == nil || store.busy || store.scanning)
         } }
         .alert("执行所选文件操作？", isPresented: $confirm) {
             Button("确认开始迁移", role: .destructive) { Task { await store.startMigration(confirmed: true) } }; Button("取消", role: .cancel) {}
-        } message: { Text(store.transferMode == .exchange ? "两边所选数据会互换。多组映射中断时可能只完成部分交换，请按任务记录核对。" : (store.keepMigrationSource ? "目标可能部分更新；来源保留。" : "直接移动：来源所选内容将移到目标，来源不再保留。目标可能部分更新，中断后请继续原任务。")) }
+        } message: {
+            if let plan = store.preview {
+                Text("请确认来源和目标应用均已从后台退出。\n\n1 · \(plan.sourceName)\n2 · \(plan.targetName)\n\n\(plan.mode.title)：\(plan.mode.explanation(keepSource: plan.preservesSource))\n操作不能整体撤销，请保持 WCMigrate 在前台。")
+            }
+        }
     }
 }
 struct ProgressViewScreen: View {
@@ -288,7 +288,11 @@ struct ProgressViewScreen: View {
                             SwiftUI.ProgressView()
                             Text("扫描 / 校验中，暂无法估算剩余时间").font(.caption).foregroundStyle(.secondary)
                         }
-                        HStack { Text("\(p.completed) / \(p.total) 个文件"); Spacer(); Text(byteText(p.bytes)) }.font(.caption.monospaced()).foregroundStyle(.secondary)
+                        if p.countsPaths {
+                            Text("\(p.completed) / \(p.total) 条路径 · 不逐个统计子文件").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        } else if p.total > 0 || p.bytes > 0 {
+                            HStack { Text("\(p.completed) / \(p.total) 个文件"); Spacer(); Text(byteText(p.bytes)) }.font(.caption.monospaced()).foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if store.busy { Label("请勿离开当前页面", systemImage: "iphone").font(.subheadline.weight(.semibold)).foregroundStyle(Color.xctAccent).frame(maxWidth: .infinity).accessibilityIdentifier("stayOnOperationPage").accessibilityValue(UIApplication.shared.isIdleTimerDisabled ? "屏幕常亮已开启" : "屏幕常亮未开启") }

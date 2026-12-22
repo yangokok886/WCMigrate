@@ -169,9 +169,13 @@ struct MigrationHistoryView: View {
             ForEach(store.records) { record in
                 Section {
                     Text(record.mode.title + " · " + record.sourceName + (record.mode == .exchange ? " ⇄ " : " → ") + record.targetName).font(.subheadline.weight(.semibold))
-                    Text(record.state == "filesVerified" ? "文件校验完成 · 应用内读取待验证" : "未完成 / 已中断 · 目标可能部分更新").font(.footnote).foregroundStyle(record.state == "filesVerified" ? Color.xctAccent : .orange)
+                    Text(record.state == "filesVerified" ? (record.selectedRootsOnly == true ? "路径核对完成 · 未逐项检查子文件" : "文件校验完成 · 应用内读取待验证") : "未完成 / 已中断 · 目标可能部分更新").font(.footnote).foregroundStyle(record.state == "filesVerified" ? Color.xctAccent : .orange)
                     Text(record.mode.sourceNote(keepSource: record.keepSource ?? true)).font(.caption).foregroundStyle(.secondary)
-                    Text("\(record.completedFiles) / \(record.files) 个文件 · \(byteText(record.completedBytes))").font(.caption)
+                    if record.selectedRootsOnly == true {
+                        Text("\(record.exchanged?.count ?? 0) / \(record.mappings.count) 条路径").font(.caption)
+                    } else {
+                        Text("\(record.completedFiles) / \(record.files) 个文件 · \(byteText(record.completedBytes))").font(.caption)
+                    }
                     if let exchanges = record.exchanged, !exchanges.isEmpty { Text("已转换 \(exchanges.count) 组路径").font(.caption).foregroundStyle(.secondary) }
                     if let pending = record.pendingExchange { Text("中断时正在转换：" + pending.source + " ⇄ " + pending.target + "；继续时先核对是否已交换").font(.caption).foregroundStyle(.orange) }
                     if record.state != "filesVerified", record.resumable == true {

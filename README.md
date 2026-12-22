@@ -1,6 +1,11 @@
 # WCMigrate
 
-适配 **iOS 26.0–27.3** 的原生应用沙盒数据迁移工具，主要用于微信及其多开应用。当前版本 **1.0.5（Build 32）**，支持 iPhone / iPad。27.3 的 LaunchServices 布局已加入适配；该系统版本尚未在 WCMigrate 真机验证。1.0.5 修复大目录暂存时被 50,000 项限制拦截，以及重装微信后选择器仍使用旧容器路径的问题：替换/直接移动模式不再保留全量目录清单；每次打开应用选择器都重新扫描，并在迁回前再次按应用身份更新目标容器。
+WCMigrate 是面向 iPhone 和 iPad 的原生应用数据迁移工具，主要用于微信及其多开应用。适配范围为 **iOS 26.0–27.3**，iOS 27.3 尚未完成真机验证。
+
+**当前源码：1.0.5（Build 34）**。GitHub Release `v1.0.5` 对应 Build 32，不含以下两项更新：
+
+- **弹窗确认**：选好应用和路径后，点暂存、迁回、继续任务或开始迁移，在弹窗中核对操作。无需先打开确认开关，点“取消”不会执行操作。操作前仍需退出相关应用。
+- **整目录暂存与迁回**：新建的同卷移动暂存和迁回任务按所选路径显示进度，操作前后核对路径身份，不逐个统计或校验子文件。开启“保留原应用数据”会改为复制暂存，仍需逐项检查。普通迁移和合并不使用这项优化。
 
 [TG频道](https://t.me/xxuegao6) · [GitHub](https://github.com/yangokok886/WCMigrate) · [GPL-3.0-or-later](LICENSE)
 
@@ -45,10 +50,10 @@ xcodebuild -project XChatTransfer.xcodeproj -scheme XChatTransfer \
 ./Scripts/test-archive.sh
 ```
 
-使用本机 Xcode 的 iOS SDK 构建（本次发布使用 Xcode 27.3 / iOS SDK 27.3，无需切换全局 Xcode；设置自己的签名后可按需调整构建脚本）：
+使用本机 Xcode 的 iOS SDK 构建（Build 34 使用 Xcode 27.3 / iOS SDK 27.3，无需切换全局 Xcode；设置自己的签名后可按需调整构建脚本）：
 
 ```sh
-# 使用当前 Xcode 的 iOS SDK（本次发布为 27.3）；可用 SDK_VERSION 指定已安装版本。
+# 使用当前 Xcode 的 iOS SDK（Build 34 使用 27.3）；可用 SDK_VERSION 指定已安装版本。
 ./Scripts/build-sdk27.sh
 python3 Scripts/verify-ipa.py build/WCMigrate-1.0.5-sdk27.3-adhoc.ipa 27.3
 ./Scripts/package-source.sh

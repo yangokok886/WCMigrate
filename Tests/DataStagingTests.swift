@@ -66,11 +66,62 @@ final class DataStagingTests: XCTestCase {
             XCTAssertTrue(FileManager.default.createFile(atPath: documents.appendingPathComponent("item-\(index).dat").path, contents: Data()))
         }
         let record = try await service.create(source: source, selections: ["Documents"])
-        let receipt = try await run(record.id)
+        let start = Date()
+        let receipt = try await service.run(record.id, preferences: preferences, systemVersion: "test", deviceModel: "test") { p in
+            XCTAssertFalse(p.stage.contains("已检查"), "整目录暂存不应逐项统计")
+        }
+        print("50,001 extra files: staging only, seconds:", Date().timeIntervalSince(start))
         XCTAssertEqual(receipt.state, "filesVerified")
+        XCTAssertEqual(receipt.selectedRootsOnly, true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: documents.path))
         let staged = try await service.application(for: record.id)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staged.root.appendingPathComponent("Documents").path).count, 50_003)
+        let target = try app("FreshInstall")
+        try await service.beginReturn(record.id, target: target)
+        let returned = try await service.run(record.id, preferences: preferences, systemVersion: "test", deviceModel: "test") { p in
+            XCTAssertTrue(p.countsPaths)
+            XCTAssertEqual(p.total, 1)
+            XCTAssertFalse(p.stage.contains("已检查"))
+        }
+        XCTAssertEqual(returned.selectedRootsOnly, true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.root.appendingPathComponent("Documents/item-50000.dat").path))
+        XCTAssertEqual(try Data(contentsOf: staged.root.appendingPathComponent("Documents/chat.db")), Data("FreshInstall chat".utf8))
+    }
+
+    func testFastStagingRejectsReplacedRootOnResume() async throws {
+        let source = try app("Old")
+        let record = try await service.create(source: source, selections: ["Documents", "Library"])
+        let task = Task {
+            try await service.run(record.id, preferences: preferences, systemVersion: "test", deviceModel: "test") { p in
+                if p.stage == "双向转换完成" { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do { _ = try await task.value; XCTFail("expected interruption") } catch is CancellationError {}
+        let staged = try await service.application(for: record.id)
+        let original = staged.root.appendingPathComponent("Documents")
+        let saved = root.appendingPathComponent("SavedDocuments")
+        try FileManager.default.moveItem(at: original, to: saved)
+        try FileManager.default.copyItem(at: saved, to: original)
+        do { _ = try await run(record.id); XCTFail("must reject a different directory with identical files") }
+        catch let diagnostic as PathDiagnostic { XCTAssertEqual(diagnostic.action, "续传核对所选路径") }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.root.appendingPathComponent("Library/Preferences/plugin.plist").path))
+    }
+
+    func testFastStagingRejectsSelectedSymlinkAndDoesNotFollowNestedLinks() async throws {
+        let source = try app("Old")
+        let outside = root.appendingPathComponent("outside")
+        try Data("untouched".utf8).write(to: outside)
+        let link = source.root.appendingPathComponent("Documents/link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        do { _ = try await service.create(source: source, selections: ["Documents/link"]); XCTFail("selected link must be rejected") }
+        catch is PathDiagnostic {}
+        let record = try await service.create(source: source, selections: ["Documents"])
+        _ = try await run(record.id)
+        let staged = try await service.application(for: record.id)
+        let moved = staged.root.appendingPathComponent("Documents/link")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved.path), outside.path)
+        try await service.delete(record.id)
+        XCTAssertEqual(try Data(contentsOf: outside), Data("untouched".utf8))
     }
 
     func testCorruptStagingRecordDoesNotHideHealthyRecords() async throws {
@@ -219,6 +270,7 @@ final class DataStagingTests: XCTestCase {
         try JSONEncoder().encode(record).write(to: url, options: .atomic)
         let recovered = try await service.list()
         XCTAssertEqual(recovered.first?.state, .stored)
+        XCTAssertEqual(recovered.first?.selectedRootsOnly, true)
     }
     func testStoredRecordCanBeDeleted() async throws {
         let source = try app("Old")
@@ -232,7 +284,9 @@ final class DataStagingTests: XCTestCase {
         let source = try app("Old")
         let record = try await service.create(source: source, selections: ["Documents"], keepSource: true)
         XCTAssertEqual(record.directoryName, "com.tencent.xin")
-        _ = try await run(record.id)
+        let receipt = try await run(record.id)
+        XCTAssertNotEqual(receipt.selectedRootsOnly, true)
+        XCTAssertEqual(receipt.files, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.root.appendingPathComponent("Documents/chat.db").path))
         let staged = try await service.application(for: record.id)
         XCTAssertEqual(try Data(contentsOf: staged.root.appendingPathComponent("Documents/chat.db")), Data("Old chat".utf8))

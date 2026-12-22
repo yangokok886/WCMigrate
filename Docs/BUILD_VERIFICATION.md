@@ -111,3 +111,10 @@ IPA SHA256：01659894d46364dc9a7d4e33b141143580b838a245533ee03c18201615ca8ce6。
 - IPA：`build/WCMigrate-1.0.5-sdk27.3-adhoc.ipa`，2,001,276 bytes；SHA-256：`6c963078df7937c77734159ad4e430bafff4c236bfb1fb520432e4b2c7db4fa0`。ZIP 完整性、Mach-O/Info.plist 一致性、ad-hoc 签名与 entitlement 检查通过。日志：`build/sdk27.3/final-build.log`；验包报告：`build/sdk27.3/ipa-verification.json`。
 - 复现：`./Scripts/build-sdk27.sh`；`python3 Scripts/verify-ipa.py build/WCMigrate-1.0.5-sdk27.3-adhoc.ipa 27.3`；`./Scripts/package-source.sh`。
 - 未包含 provisioning profile，普通真机安装需重新签名；尚未完成真机安装、启动、微信数据迁回和 iOS 27.3 运行验证。
+
+## 1.0.5（Build 34）· 2026-12-22
+
+- 已复跑 `swift test -c release`：共 141 项，140 项通过，1 项可选大文件基准测试跳过，0 失败。`DataStagingTests` 24 项全部通过，包括 Build 32 验收记录中的 4 项 `invalidPath` 失败用例。
+- 暂存回归用例额外创建 50,001 个文件，验证按路径暂存、迁回和目标原内容保留。此测试不是百万文件真机测速，也不验证微信内部数据库兼容性。
+- iOS 27.2 模拟器：迁移取消后重新确认、移动和复制暂存弹窗取消、新手导览三项定向测试通过。导览测试修正了旧设置标签定位方式后复跑通过。
+- 未进行真机安装、运行和真实微信数据迁回验证。

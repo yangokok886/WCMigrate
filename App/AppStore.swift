@@ -505,8 +505,13 @@ import SQLite3
             do {
                 let receipt = try await action()
                 operationSucceeded = true
-                progress = BackupProgress(title + "校验完成", receipt.files, receipt.files, receipt.bytes, fraction: 1)
-                audit(title + " · 所选路径文件操作校验完成；需在目标应用内确认兼容性")
+                if receipt.selectedRootsOnly == true {
+                    progress = .paths(title + "完成 · 已核对所选路径", receipt.mappings.count, receipt.mappings.count)
+                    audit(title + " · 所选路径身份核对完成，未逐个检查子文件")
+                } else {
+                    progress = BackupProgress(title + "校验完成", receipt.files, receipt.files, receipt.bytes, fraction: 1)
+                    audit(title + " · 所选路径文件操作校验完成；需在目标应用内确认兼容性")
+                }
             } catch { abandonUnfinishedRename(); fail(error) }
             await refreshRecords()
         }

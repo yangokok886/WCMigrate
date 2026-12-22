@@ -24,7 +24,7 @@ codesign -d --entitlements :- "$APP" > "$OUT/entitlements.plist" 2> "$OUT/signat
 xcrun vtool -show-build "$APP/XChatTransfer" > "$OUT/macho.txt"
 xcrun lipo -archs "$APP/XChatTransfer" > "$OUT/archs.txt"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Info.plist")
-IPA="$ROOT/build/WCMigrate-$VERSION-sdk$SDK_VERSION-adhoc.ipa"
+IPA="${IPA_OUTPUT:-$ROOT/build/WCMigrate-$VERSION-sdk$SDK_VERSION-adhoc.ipa}"
 (cd "$STAGE" && /usr/bin/zip -qry "$IPA.tmp" Payload)
 unzip -t "$IPA.tmp" > "$OUT/zip-validation.log"
 mv "$IPA.tmp" "$IPA"

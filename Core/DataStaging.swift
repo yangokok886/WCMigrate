@@ -31,8 +31,9 @@ public struct StagedData: Codable, Identifiable, Sendable {
     /// One optional identity label for WeChat data. Priority: account, then wxid.
     public var accountIdentifier: String? = nil
     public var layoutUpgradePending: Bool? = nil
+    public var selectedRootsOnly: Bool? = nil
 
-    private enum CodingKeys: String, CodingKey { case id, created, application, selections, state, incomingTask, returnTask, returnTarget, bytes, files, directoryName, keepSource, accountIdentifier, layoutUpgradePending }
+    private enum CodingKeys: String, CodingKey { case id, created, application, selections, state, incomingTask, returnTask, returnTarget, bytes, files, directoryName, keepSource, accountIdentifier, layoutUpgradePending, selectedRootsOnly }
     public init(id: UUID, created: Date, application: AppInstance, selections: [String], state: State, incomingTask: UUID, returnTask: UUID? = nil, returnTarget: AppInstance? = nil, bytes: Int64 = 0, files: Int = 0, directoryName: String? = nil, keepSource: Bool = false) {
         self.id = id; self.created = created; self.application = application; self.selections = selections; self.state = state; self.incomingTask = incomingTask; self.returnTask = returnTask; self.returnTarget = returnTarget; self.bytes = bytes; self.files = files; self.directoryName = directoryName; self.keepSource = keepSource
     }
@@ -44,6 +45,7 @@ public struct StagedData: Codable, Identifiable, Sendable {
         bytes = try c.decodeIfPresent(Int64.self, forKey: .bytes) ?? 0; files = try c.decodeIfPresent(Int.self, forKey: .files) ?? 0
         directoryName = try c.decodeIfPresent(String.self, forKey: .directoryName); keepSource = try c.decodeIfPresent(Bool.self, forKey: .keepSource) ?? false
         accountIdentifier = try c.decodeIfPresent(String.self, forKey: .accountIdentifier)
+        selectedRootsOnly = try c.decodeIfPresent(Bool.self, forKey: .selectedRootsOnly)
         layoutUpgradePending = try c.decodeIfPresent(Bool.self, forKey: .layoutUpgradePending)
     }
     public var mappings: [DirectoryMapping] { selections.map { DirectoryMapping(source: $0, target: $0) } }
@@ -175,13 +177,16 @@ public actor DataStagingService {
             let task = item.state == .incoming ? item.incomingTask : (item.state == .returning ? item.returnTask : nil)
             if !running, let task, let receipt = history.first(where: { $0.id == task }), receipt.state == "filesVerified" {
                 item.state = item.state == .incoming ? .stored : .returned
-                item.bytes = receipt.bytes; item.files = receipt.files; try save(item)
+                item.bytes = receipt.bytes; item.files = receipt.files; item.selectedRootsOnly = receipt.selectedRootsOnly; try save(item)
             }
             if !running, item.directoryName == nil, item.state == .stored || item.state == .returned {
                 item = try upgradeLayout(item)
             }
             if item.accountIdentifier == nil, item.state == .stored || item.state == .returning || item.state == .returned,
-               let identity = WeChatIdentityResolver.preferredIdentifier(in: try folder(item)) {
+               let directory = try? folder(item),
+               let login = try? PathSafety.resolve("Documents/LoginInfo2.dat", in: directory),
+               (try? fm.attributesOfItem(atPath: login.path)[.type] as? FileAttributeType) == .typeRegular,
+               let identity = WeChatIdentityResolver.preferredIdentifier(in: directory) {
                 item.accountIdentifier = identity
                 try? save(item)
             }
@@ -242,10 +247,10 @@ public actor DataStagingService {
             }
             result = try await migration.migrate(source: source, target: target, mappings: item.mappings, mode: incoming && item.keepSource ? .replace : .exchange,
                 preferences: preferences, systemVersion: systemVersion, deviceModel: deviceModel, allowOverwrite: true,
-                taskID: taskID, diagnostic: diagnostic, progress: progress)
+                taskID: taskID, stagingRecordID: id, diagnostic: diagnostic, progress: progress)
         }
         guard result.state == "filesVerified" else { throw TransferError.unavailable }
-        item.state = incoming ? .stored : .returned; item.bytes = result.bytes; item.files = result.files
+        item.state = incoming ? .stored : .returned; item.bytes = result.bytes; item.files = result.files; item.selectedRootsOnly = result.selectedRootsOnly
         try save(item)
         return result
     }

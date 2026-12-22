@@ -10,7 +10,7 @@ enum AppPage: String, CaseIterable {
 @MainActor final class ProductTour: ObservableObject {
     enum Step: String, CaseIterable {
         case source, sourceChoice, target, targetChoice, mode, files, documents, library, filesDone, next, check
-        case configurationTab, configurationSave, configurationImport, stagingTab, stagingCreate, stagingSource, stagingChoice, stagingClosed, stagingAccepted, stagingStart, finish
+        case configurationTab, configurationSave, configurationImport, stagingTab, stagingCreate, stagingSource, stagingChoice, stagingStart, finish
         var copy: (String, String) {
             switch self {
             case .source: return ("先点原来的微信", "想搬哪个微信的数据，就先点这里选它。现在是演练，不会动你的聊天记录。")
@@ -31,9 +31,7 @@ enum AppPage: String, CaseIterable {
             case .stagingCreate: return ("点这里建一份暂存", "暂存放在 WCMigrate 里面的独立文件夹，不会覆盖 WCMigrate 自己的设置。")
             case .stagingSource: return ("先选掉签的旧微信", "来源还是你手机上的旧应用。我们继续用示例演练，不读真实数据。")
             case .stagingChoice: return ("点这一个示例微信", "真正使用时选要重装的旧微信。暂存列表与迁移列表按相同规则排列，官方微信优先。")
-            case .stagingClosed: return ("操作前先退出旧微信", "实际暂存前，把旧微信从后台划掉；WCMigrate 留在当前页面运行。演练中点一下这个开关。")
-            case .stagingAccepted: return ("记住：暂存是搬走", "成功的内容会离开旧微信。暂存期间千万别卸载 WCMigrate，数据就保存在它里面。点一下确认。")
-            case .stagingStart: return ("最后才检查并暂存", "点这个按钮结束演练，不会移动数据。真正使用时，等全部显示“已暂存”再重装；装好后从暂存记录选新微信迁回。")
+            case .stagingStart: return ("最后才检查并暂存", "实际操作时，先退出旧微信，再点这里核对弹窗里的暂存方式。暂存期间不要卸载 WCMigrate。演练中点这里不会移动数据。")
             case .finish: return ("你已经走过一遍了", "迁移管两个应用间搬数据；插件配置管设置文件；数据暂存管单个微信重装。退出演练后，刚才的示例选择会全部清掉。")
             }
         }

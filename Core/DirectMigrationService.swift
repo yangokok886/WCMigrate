@@ -19,6 +19,8 @@ public struct MigrationSummary: Codable, Sendable {
     public let mode: TransferMode
     // Missing in older saved plans: their inventories were always complete.
     public var inventoryComplete: Bool? = nil
+    // Only new atomic staging plans use this. Older plans keep their full checks.
+    public var selectedRootsOnly: Bool? = nil
     public var keepSource: Bool? = nil
     public var preservesSource: Bool { mode != .exchange && (keepSource ?? true) }
 }
@@ -43,6 +45,7 @@ public struct MigrationReceipt: Identifiable, Codable, Sendable {
     public var configurationID: UUID? = nil
     public var exchanged: [DirectoryMapping]? = nil
     public var pendingExchange: DirectoryMapping? = nil
+    public var selectedRootsOnly: Bool? = nil
     public var keepSource: Bool? = nil
     public var mode: TransferMode { operation ?? .replace }
 }
@@ -311,7 +314,7 @@ public actor DirectMigrationService {
         #endif
     }
     private func tree(root: URL, relative: String, detailed: Bool = true, retainItems: Bool = true,
-                      scanned: (Int) -> Void = { _ in }) throws -> Tree {
+                      selectedRootOnly: Bool = false, scanned: (Int) -> Void = { _ in }) throws -> Tree {
         prepareAccess(root); prepareAccess(root.appendingPathComponent(relative))
         let base = try PathSafety.potential(relative, in: root, prepareAccess: prepareAccess)
         var initial = stat()
@@ -331,13 +334,16 @@ public actor DirectMigrationService {
         // Descendants are read relative to open directory descriptors. This avoids
         // resolving every ancestor and probing access again for every single file.
         // No-follow flags and inode checks keep symlink/replacement protection.
-        func walk(_ url: URL, _ inside: String, depth: Int = 0, parent: Int32 = AT_FDCWD, name: String? = nil) throws {
+        // Keep one open directory per level, not a Swift call stack and two
+        // autorelease pools per level. The depth limit must also work in Debug.
+        var directories: [(url: URL, inside: String, fd: Int32, stream: UnsafeMutablePointer<DIR>)] = []
+        defer { for frame in directories.reversed() { closedir(frame.stream) } }
+        func visit(_ url: URL, _ inside: String, parent: Int32 = AT_FDCWD, name: String? = nil) throws {
             try autoreleasepool {
                 try Task.checkCancellation()
-                // A malformed or unexpectedly recursive tree must fail with a useful
-                // diagnostic instead of consuming the process stack until the OS kills it.
-                guard depth <= 128 else {
-                    throw PathDiagnostic("扫描文件树", url.path, "目录层级超过 128 层，已停止扫描以避免递归耗尽。")
+                // Bound the number of open descriptors even on malformed trees.
+                guard directories.count <= 128 else {
+                    throw PathDiagnostic("扫描文件树", url.path, "目录层级超过 128 层，已停止扫描以避免耗尽文件描述符。")
                 }
                 let entry = name ?? url.path
                 var info = stat()
@@ -368,7 +374,9 @@ public actor DirectMigrationService {
                     }
                 }
                 scanned(scannedEntries)
-                if directory {
+                // A same-volume rename moves the directory object, not its children.
+                // Do not open or enumerate descendants, including nested links.
+                if directory && !selectedRootOnly {
                     var fd = XCTOpenDirectoryAt(parent, entry)
                     if fd < 0 && (errno == EACCES || errno == EPERM) {
                         prepareAccess(url)
@@ -382,33 +390,28 @@ public actor DirectMigrationService {
                     guard let stream = fdopendir(fd) else {
                         let code = errno; close(fd); throw PathDiagnostic.system("枚举扫描目录", url.path, code: code)
                     }
-                    defer { closedir(stream) }
-                    // Consume entries directly from the directory stream. Keeping a
-                    // second [String] for every directory made a 20-50万 item chat tree
-                    // peak memory before the actual migration even started.
-                    while true {
-                        var finished = false
-                        try autoreleasepool {
-                            try Task.checkCancellation()
-                            errno = 0
-                            guard let record = readdir(stream) else {
-                                guard errno == 0 else { throw PathDiagnostic.system("枚举扫描目录", url.path, code: errno) }
-                                finished = true
-                                return
-                            }
-                            let childName = withUnsafePointer(to: &record.pointee.d_name) {
-                                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
-                            }
-                            guard childName != ".", childName != ".." else { return }
-                            try walk(url.appendingPathComponent(childName), inside.isEmpty ? childName : inside + "/" + childName,
-                                     depth: depth + 1, parent: fd, name: childName)
-                        }
-                        if finished { break }
-                    }
+                    directories.append((url, inside, fd, stream))
                 }
             }
         }
-        try walk(base, "")
+        try visit(base, "")
+        while let frame = directories.last {
+            try autoreleasepool {
+                try Task.checkCancellation()
+                errno = 0
+                guard let record = readdir(frame.stream) else {
+                    guard errno == 0 else { throw PathDiagnostic.system("枚举扫描目录", frame.url.path, code: errno) }
+                    closedir(directories.removeLast().stream)
+                    return
+                }
+                let childName = withUnsafePointer(to: &record.pointee.d_name) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+                }
+                guard childName != ".", childName != ".." else { return }
+                let relativeChild = frame.inside.isEmpty ? childName : frame.inside + "/" + childName
+                try visit(frame.url.appendingPathComponent(childName), relativeChild, parent: frame.fd, name: childName)
+            }
+        }
         // Detailed snapshots are journaled and used to generate deterministic move
         // steps. Lightweight preflight snapshots are compared by path and do not need
         // this expensive full sort.
@@ -425,16 +428,18 @@ public actor DirectMigrationService {
         let destination = store.resolvingSymlinksInPath().path
         guard destination != s, destination != t, !destination.hasPrefix(s + "/"), !destination.hasPrefix(t + "/") else { throw TransferError.invalidPath }
     }
-    private func preflight(source: AppInstance, target: AppInstance, mappings: [DirectoryMapping], mode: TransferMode, keepSource: Bool = true, taskID: UUID? = nil, progress: @Sendable (BackupProgress) -> Void = { _ in }) throws -> (MigrationSummary, [Tree], [Tree]) {
+    private func preflight(source: AppInstance, target: AppInstance, mappings: [DirectoryMapping], mode: TransferMode, keepSource: Bool = true, taskID: UUID? = nil, selectedRootsOnly: Bool = false, progress: @Sendable (BackupProgress) -> Void = { _ in }) throws -> (MigrationSummary, [Tree], [Tree]) {
         try validate(source: source, target: target, mappings: mappings)
         var sources: [Tree] = []; var targets: [Tree] = []
         var total: Int64 = 0; var largest: Int64 = 0; var added: Int64 = 0
         var scannedTotal = 0
         var lastReport = Date.distantPast
         let lightweightMove = mode == .replace && !keepSource
-        progress(BackupProgress("统计所选目录（不读取文件内容）", 0, 0, 0))
+        progress(selectedRootsOnly ? .paths("核对所选路径和存储卷", 0, mappings.count) : BackupProgress("统计所选目录（不读取文件内容）", 0, 0, 0))
         for m in mappings {
+            try Task.checkCancellation()
             func scan(_ app: AppInstance, _ path: String, retainItems: Bool) throws -> Tree {
+                if selectedRootsOnly { return try tree(root: app.root, relative: path, selectedRootOnly: true) }
                 let result = try tree(root: app.root, relative: path, detailed: false, retainItems: retainItems) { count in
                     let now = Date()
                     if now.timeIntervalSince(lastReport) >= 0.25 {
@@ -453,6 +458,14 @@ public actor DirectMigrationService {
             let retainTargetItems = !lightweightMove && (mode != .replace || s.isComplete)
             let t = try scan(target, m.target, retainItems: retainTargetItems)
             guard !s.items.isEmpty else { throw TransferError.invalidPath }
+            if selectedRootsOnly {
+                // An incoming destination must remain vacant even if it appeared
+                // between the staging service's initial check and this snapshot.
+                if target.id.hasPrefix("staging-") && !t.items.isEmpty { throw MigrationFailure.conflict }
+                if let a = s.items.first, let b = t.items.first, a.device == b.device && a.inode == b.inode {
+                    throw MigrationFailure.conflict
+                }
+            }
             // Atomic directory exchange does not need a per-entry manifest: the
             // whole selected root is moved/swapped in one filesystem operation,
             // while streamed counts and totals verify the result. Keep the bounded
@@ -491,7 +504,7 @@ public actor DirectMigrationService {
             sourceBundleID: source.bundleIdentifier, targetBundleID: target.bundleIdentifier,
             files: fileCount, bytes: total, largestFile: largest, targetFiles: targets.reduce(0) { $0 + $1.fileCount },
             mappings: mappings, targetPreferencesExist: false, mode: mode,
-            inventoryComplete: !lightweightMove && sources.allSatisfy(\.isComplete), keepSource: keepSource), sources, targets)
+            inventoryComplete: !selectedRootsOnly && !lightweightMove && sources.allSatisfy(\.isComplete), selectedRootsOnly: selectedRootsOnly ? true : nil, keepSource: keepSource), sources, targets)
     }
     public func preview(source: AppInstance, target: AppInstance, mappings: [DirectoryMapping], mode: TransferMode = .replace, keepSource: Bool = true, detailed: Bool = true) throws -> MigrationSummary {
         if detailed { return try preflight(source: source, target: target, mappings: mappings, mode: mode, keepSource: keepSource).0 }
@@ -534,8 +547,10 @@ public actor DirectMigrationService {
     private func createParents(of url: URL, in root: URL) throws {
         let canonical = root.resolvingSymlinksInPath()
         let parent = url.deletingLastPathComponent()
-        guard parent == canonical || parent.path.hasPrefix(canonical.path + "/") else { throw TransferError.invalidPath }
-        if parent == canonical { return }
+        // A decoded file URL can lack the trailing directory slash. Compare
+        // canonical paths, not URL flags, for a selection directly under root.
+        if parent.path == canonical.path { return }
+        guard parent.path.hasPrefix(canonical.path + "/") else { throw TransferError.invalidPath }
         let relative = String(parent.path.dropFirst(canonical.path.count + 1))
         var current = canonical
         for part in relative.split(separator: "/") {
@@ -1095,6 +1110,22 @@ public actor DirectMigrationService {
             }
             for (i, m) in mappings.enumerated() {
                 if refreshCopyStaging || (summary.keepSource == false && mode != .exchange) { break }
+                if summary.selectedRootsOnly == true {
+                    guard mode == .exchange else { throw TransferError.corruptBackup }
+                    let a = try tree(root: source.root, relative: m.source, selectedRootOnly: true)
+                    let b = try tree(root: target.root, relative: m.target, selectedRootOnly: true)
+                    let recorded = receipt.exchanged?.contains { $0.id == m.id } == true
+                    // Reconcile both sides across a crash between the rename and
+                    // the journal write. Never infer a swap from similar contents.
+                    if a.items == targets[i].items && b.items == sources[i].items,
+                       recorded || receipt.pendingExchange?.id == m.id || plan.completed[i] != nil {
+                        plan.completed[i] = [a, b]
+                        if !recorded { receipt.exchanged?.append(m) }
+                    } else if recorded || plan.completed[i] != nil || a.items != sources[i].items || b.items != targets[i].items {
+                        throw PathDiagnostic("续传核对所选路径", m.source + " ⇄ " + m.target, "所选路径的身份或状态与原任务不符，未重复交换。")
+                    }
+                    continue
+                }
                 let a = try monitoredTree(root: source.root, relative: m.source), b = try monitoredTree(root: target.root, relative: m.target)
                 if let done = plan.completed[i] {
                     guard sameShape(a, done[0]), sameShape(b, done[1]) else { throw PathDiagnostic("续传复查已完成映射", source.root.appendingPathComponent(m.source).path + " ⇄ " + target.root.appendingPathComponent(m.target).path, "已完成项目的目录结构、文件身份、大小或修改时间发生变化，未继续写入。") }
@@ -1123,7 +1154,11 @@ public actor DirectMigrationService {
             try persistPlan(plan); try persist(receipt)
         } else {
             if let taskID, try history().contains(where: { $0.id == taskID }) { throw MigrationFailure.conflict }
-            let fresh = try preflight(source: source, target: target, mappings: requestedMappings, mode: requestedMode, keepSource: keepSource, taskID: taskID, progress: progress)
+            let rootsOnly = requestedMode == .exchange && stagingRecordID.map {
+                let stagingID = "staging-" + $0.uuidString
+                return source.id == stagingID || target.id == stagingID
+            } == true
+            let fresh = try preflight(source: source, target: target, mappings: requestedMappings, mode: requestedMode, keepSource: keepSource, taskID: taskID, selectedRootsOnly: rootsOnly, progress: progress)
             summary = fresh.0; sources = fresh.1; targets = fresh.2
             mode = summary.mode; mappings = summary.mappings
             plan = ResumePlan(source: source, target: target, summary: summary, sources: sources, targets: targets)
@@ -1131,6 +1166,7 @@ public actor DirectMigrationService {
                 sourceBundleID: source.bundleIdentifier, targetBundleID: target.bundleIdentifier, state: "preflight",
                 files: summary.files, bytes: summary.bytes, completedFiles: 0, completedBytes: 0, preferences: [], preferenceAbsences: [], mappings: mappings)
             receipt.keepSource = summary.keepSource
+            receipt.selectedRootsOnly = summary.selectedRootsOnly
             receipt.operation = mode; receipt.configurationID = configurationID; receipt.resumable = true; receipt.exchanged = []
             try persistPlan(plan); try persist(receipt)
         }
@@ -1140,7 +1176,10 @@ public actor DirectMigrationService {
             }
             // Configuration snapshots are an independent manual action, never a migration prerequisite.
             finishPhase()
-            progress(BackupProgress("复查所选数据", 0, summary.files, 0))
+            let rootsOnly = summary.selectedRootsOnly == true
+            if rootsOnly {
+                diagnostic("快速暂存 · 仅核对所选路径的类型、设备和文件身份，不逐项统计子文件")
+            } else { progress(BackupProgress("复查所选数据", 0, summary.files, 0)) }
             receipt.state = mode == .exchange ? "exchanging" : "transferring"; try persist(receipt)
             var lastReceiptSave = Date.distantPast
             var lastUIUpdate = Date.distantPast
@@ -1162,16 +1201,17 @@ public actor DirectMigrationService {
                 let targetBase = try PathSafety.potential(mapping.target, in: target.root, prepareAccess: prepareAccess)
                 phase = "映射 \(index + 1) 执行前复查 · \(mapping.source)"
                 phaseStart = Date()
-                progress(BackupProgress(phase, receipt.completedFiles, summary.files, receipt.completedBytes))
+                progress(rootsOnly ? .paths("核对所选路径 · " + mapping.source, plan.completed.count, mappings.count) : BackupProgress(phase, receipt.completedFiles, summary.files, receipt.completedBytes))
                 // A fresh migration has just completed the full preflight
                 // inventory above. Rewalking every selected chat directory
                 // here doubled the expensive scan before the first byte moved.
                 // Resumes still revalidate both sides because they may have
                 // been changed while the app was not running.
-                if resuming != nil && !refreshCopyStaging {
+                // Fast staging rechecks both roots immediately before the rename.
+                if !rootsOnly && resuming != nil && !refreshCopyStaging {
                     guard sameShape(try monitoredTree(root: source.root, relative: mapping.source), sources[index]),
                           sameShape(try monitoredTree(root: target.root, relative: mapping.target), targets[index]) else { throw MigrationFailure.changed }
-                } else {
+                } else if !rootsOnly {
                     diagnostic("执行前复查 · 使用已完成的预检快照，跳过重复扫描")
                 }
                 finishPhase()
@@ -1207,20 +1247,35 @@ public actor DirectMigrationService {
                     try createParents(of: targetBase, in: target.root)
                     prepareAccess(sourceBase.deletingLastPathComponent()); prepareAccess(targetBase.deletingLastPathComponent())
                     receipt.pendingExchange = mapping; try persist(receipt); try Task.checkCancellation()
+                    if rootsOnly {
+                        let currentSource = try tree(root: source.root, relative: mapping.source, selectedRootOnly: true)
+                        let currentTarget = try tree(root: target.root, relative: mapping.target, selectedRootOnly: true)
+                        guard currentSource.items == sources[index].items, currentTarget.items == targets[index].items else {
+                            throw MigrationFailure.changed
+                        }
+                    }
                     // One kernel operation per pair: no huge temporary chat copy or three-step rename gap.
                     let result = targets[index].items.isEmpty ? XCTMoveExclusive(sourceBase.path, targetBase.path) : XCTSwapPaths(sourceBase.path, targetBase.path)
                     guard result == 0 else { receipt.pendingExchange = nil; throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                     receipt.exchanged?.append(mapping); receipt.pendingExchange = nil; try persist(receipt)
-                    let afterSource = try monitoredTree(root: source.root, relative: mapping.source)
-                    let afterTarget = try monitoredTree(root: target.root, relative: mapping.target)
-                    guard sameShape(afterTarget, sources[index]),
-                          sameShape(afterSource, targets[index]) else { throw MigrationFailure.changed }
+                    let afterSource: Tree, afterTarget: Tree
+                    if rootsOnly {
+                        afterSource = try tree(root: source.root, relative: mapping.source, selectedRootOnly: true)
+                        afterTarget = try tree(root: target.root, relative: mapping.target, selectedRootOnly: true)
+                        guard afterTarget.items == sources[index].items, afterSource.items == targets[index].items else { throw MigrationFailure.changed }
+                    } else {
+                        afterSource = try monitoredTree(root: source.root, relative: mapping.source)
+                        afterTarget = try monitoredTree(root: target.root, relative: mapping.target)
+                        guard sameShape(afterTarget, sources[index]), sameShape(afterSource, targets[index]) else { throw MigrationFailure.changed }
+                    }
                     receipt.completedFiles += sources[index].fileCount + targets[index].fileCount
                     receipt.completedBytes += sources[index].fileBytes + targets[index].fileBytes
                     plan.completed[index] = [afterSource, afterTarget]
                     finishPhase()
                     try persistPlan(plan)
-                    try persist(receipt); progress(BackupProgress("双向转换完成", receipt.completedFiles, summary.files, receipt.completedBytes, fraction: Double(index + 1) / Double(mappings.count))); continue
+                    try persist(receipt)
+                    progress(rootsOnly ? .paths("双向转换完成", plan.completed.count, mappings.count) : BackupProgress("双向转换完成", receipt.completedFiles, summary.files, receipt.completedBytes, fraction: Double(index + 1) / Double(mappings.count)))
+                    continue
                 }
                 var replacedDirectories: Set<String> = []
                 for item in sources[index].items {
@@ -1344,7 +1399,8 @@ public actor DirectMigrationService {
                 try persistPlan(plan)
             }
             receipt.state = "filesVerified"; try persist(receipt)
-            progress(BackupProgress("文件操作校验完成", summary.files, summary.files, summary.bytes, fraction: 1)); return receipt
+            progress(rootsOnly ? .paths("所选路径核对完成", mappings.count, mappings.count) : BackupProgress("文件操作校验完成", summary.files, summary.files, summary.bytes, fraction: 1))
+            return receipt
         } catch {
             diagnostic("迁移停止阶段 · \(phase) · \(String(describing: error))")
             finishPhase()

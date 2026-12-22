@@ -100,6 +100,12 @@ public struct BackupProgress: Sendable {
     public var total: Int
     public var bytes: Int64
     public var fraction: Double?
+    public var countsPaths = false
+    public static func paths(_ stage: String, _ completed: Int, _ total: Int) -> BackupProgress {
+        var value = BackupProgress(stage, completed, total, 0, fraction: total > 0 ? Double(completed) / Double(total) : nil)
+        value.countsPaths = true
+        return value
+    }
     public init(_ stage: String, _ completed: Int, _ total: Int, _ bytes: Int64, fraction: Double? = nil) {
         self.stage = stage; self.completed = completed; self.total = total; self.bytes = bytes; self.fraction = fraction
     }
