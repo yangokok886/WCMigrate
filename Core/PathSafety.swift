@@ -4,7 +4,7 @@ import Darwin
 import CSupport
 #endif
 
-public struct PathDiagnostic: Error, LocalizedError, Sendable {
+public struct PathDiagnostic: Error, LocalizedError, Sendable, Codable {
     public let action: String
     public let path: String
     public let reason: String
@@ -12,7 +12,13 @@ public struct PathDiagnostic: Error, LocalizedError, Sendable {
     public init(_ action: String, _ path: String, _ reason: String, code: Int32? = nil) { self.action = action; self.path = path; self.reason = reason; self.code = code }
     public var errorDescription: String? { "步骤：\(action)\n路径：\(path)\n原因：\(reason)" + (code.map { "\nPOSIX errno=\($0)：" + String(cString: strerror($0)) } ?? "") }
     public static func system(_ action: String, _ path: String, code: Int32) -> PathDiagnostic {
-        PathDiagnostic(action, path, code == EPERM ? "系统沙盒拒绝访问；检查签名 App Group 和容器授权。" : code == EACCES ? "文件权限不允许当前用户访问。" : code == ENOENT ? "文件或目录不存在。" : "文件系统调用失败。", code: code)
+        PathDiagnostic(action, path, code == EPERM ? "系统不允许此操作。仅凭此错误无法判断是文件保护、目录权限还是签名中的 App Group 配置问题。" : code == EACCES ? "文件权限不允许当前用户访问。" : code == ENOENT ? "文件或目录不存在。" : "文件系统调用失败。", code: code)
+    }
+    static func stagingOriginal(_ path: String, code: Int32, detail: String? = nil) -> PathDiagnostic {
+        guard code == EPERM || code == EACCES else { return .system("暂存原目标", path, code: code) }
+        let explanation = detail.map { $0 + "。" } ?? ""
+        return PathDiagnostic("暂存原目标", path,
+            "系统拒绝重命名目标原件。" + explanation + "此项未替换，其他项目可能已更新。请保留来源和任务记录，确认目标可写后再从迁移记录继续。", code: code)
     }
 }
 public enum PathSafety {

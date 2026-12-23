@@ -178,6 +178,11 @@ struct MigrationHistoryView: View {
                     }
                     if let exchanges = record.exchanged, !exchanges.isEmpty { Text("已转换 \(exchanges.count) 组路径").font(.caption).foregroundStyle(.secondary) }
                     if let pending = record.pendingExchange { Text("中断时正在转换：" + pending.source + " ⇄ " + pending.target + "；继续时先核对是否已交换").font(.caption).foregroundStyle(.orange) }
+                    if record.state != "filesVerified", let failure = record.lastPathError {
+                        DisclosureGroup("上次失败：" + failure.action) {
+                            Text(failure.localizedDescription).font(.footnote).textSelection(.enabled)
+                        }.foregroundStyle(.orange)
+                    }
                     if record.state != "filesVerified", record.resumable == true {
                         Button("检查并继续迁移") { resuming = record }.disabled(store.busy).accessibilityIdentifier("resumeMigration-" + record.id.uuidString)
                     }

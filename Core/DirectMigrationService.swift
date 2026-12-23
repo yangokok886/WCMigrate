@@ -45,6 +45,7 @@ public struct MigrationReceipt: Identifiable, Codable, Sendable {
     public var configurationID: UUID? = nil
     public var exchanged: [DirectoryMapping]? = nil
     public var pendingExchange: DirectoryMapping? = nil
+    public var lastPathError: PathDiagnostic? = nil
     public var selectedRootsOnly: Bool? = nil
     public var keepSource: Bool? = nil
     public var mode: TransferMode { operation ?? .replace }
@@ -192,13 +193,17 @@ public actor DirectMigrationService {
         if !fm.fileExists(atPath: url.path) { return nil }
         return try JSONDecoder().decode(String?.self, from: Data(contentsOf: url))
     }
+    // All destination URLs come from PathSafety.potential, which canonicalizes
+    // the root first. Use the same spelling for the journal, including /var aliases.
+    private func journalRelativePath(_ path: String, root: URL) throws -> String {
+        let prefix = root.path + "/"
+        guard path.hasPrefix(prefix) else { throw TransferError.invalidPath }
+        return String(path.dropFirst(prefix.count))
+    }
     private func persistReplacement(_ id: UUID, temporary: URL, destination: URL, backup: URL, targetRoot: URL) throws {
-        let root = targetRoot.standardizedFileURL.path
-        func relative(_ url: URL) -> String {
-            let path = url.standardizedFileURL.path
-            return path.hasPrefix(root + "/") ? String(path.dropFirst(root.count + 1)) : path
-        }
-        let pending = PendingReplacement(temporary: relative(temporary), destination: relative(destination), backup: relative(backup))
+        let pending = try PendingReplacement(temporary: journalRelativePath(temporary.path, root: targetRoot),
+                                             destination: journalRelativePath(destination.path, root: targetRoot),
+                                             backup: journalRelativePath(backup.path, root: targetRoot))
         try DurableJournal.write(JSONEncoder().encode(pending), to: temporaryJournalURL(id))
     }
     private func readReplacement(_ id: UUID) throws -> PendingReplacement? {
@@ -207,15 +212,40 @@ public actor DirectMigrationService {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(PendingReplacement.self, from: data)
     }
-    private func recoverReplacement(_ id: UUID, targetRoot: URL) throws {
+    private func recoverReplacement(_ id: UUID, targetRoot: URL, mappings: [DirectoryMapping]) throws {
         guard let pending = try readReplacement(id) else { return }
-        let temporary = try PathSafety.potential(pending.temporary, in: targetRoot, prepareAccess: prepareAccess)
-        let destination = try PathSafety.potential(pending.destination, in: targetRoot, prepareAccess: prepareAccess)
-        let backup = try PathSafety.potential(pending.backup, in: targetRoot, prepareAccess: prepareAccess)
-        var tempInfo = stat(), destinationInfo = stat(), backupInfo = stat()
-        let hasTemp = lstat(temporary.path, &tempInfo) == 0
-        let hasDestination = lstat(destination.path, &destinationInfo) == 0
-        let hasBackup = lstat(backup.path, &backupInfo) == 0
+        // Build 32 could save absolute names when the original root was an alias.
+        // Strip only this task's canonical root; validate every remaining component.
+        func relative(_ path: String) throws -> String {
+            if path.hasPrefix("/") { return try journalRelativePath(path, root: targetRoot) }
+            return path
+        }
+        let destinationPath = try relative(pending.destination)
+        guard mappings.contains(where: { destinationPath == $0.target || destinationPath.hasPrefix($0.target + "/") }) else {
+            throw TransferError.invalidPath
+        }
+        let temporary = try PathSafety.potential(relative(pending.temporary), in: targetRoot, prepareAccess: prepareAccess)
+        let destination = try PathSafety.potential(destinationPath, in: targetRoot, prepareAccess: prepareAccess)
+        let backup = try PathSafety.potential(relative(pending.backup), in: targetRoot, prepareAccess: prepareAccess)
+        let prefix = ".xct-" + id.uuidString + "-"
+        let parent = destination.deletingLastPathComponent().path
+        let names = [("copy.partial", "replace.backup"), ("directory.partial", "replace.backup"), ("root-copy.partial", "root-replace.backup")]
+        guard temporary.deletingLastPathComponent().path == parent, backup.deletingLastPathComponent().path == parent,
+              names.contains(where: { temporary.lastPathComponent == prefix + $0.0 && backup.lastPathComponent == prefix + $0.1 }),
+              destination.path != temporary.path, destination.path != backup.path else { throw TransferError.invalidPath }
+        // An inaccessible item is not a missing item. Never discard recovery
+        // data, or attempt to restore over an unknown destination, on EPERM.
+        func exists(_ url: URL) throws -> Bool {
+            var info = stat()
+            if lstat(url.path, &info) == 0 { return true }
+            let code = errno
+            guard code == ENOENT else { throw PathDiagnostic.system("核对中断的替换任务", url.path, code: code) }
+            return false
+        }
+        let hasTemp = try exists(temporary)
+        let hasDestination = try exists(destination)
+        let hasBackup = try exists(backup)
+        guard !(hasTemp && hasDestination && hasBackup) else { throw MigrationFailure.changed }
         if hasDestination {
             // The new item was installed. Only our journaled preimage may be removed.
             if hasBackup { try fm.removeItem(at: backup) }
@@ -639,7 +669,36 @@ public actor DirectMigrationService {
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH)); CC_SHA256_Final(&digest, &ctx)
         return (digest.map { String(format: "%02x", $0) }.joined(), size)
     }
-    private func copyVerified(source: URL, destination: URL, expected: Item, temporary: URL, commit: () throws -> Void, progress: (Int64, Bool) throws -> Void) throws -> Bool {
+    // Only compare files after a denied rename (or on resume). A same-size
+    // target alone is never enough to count a replacement as complete.
+    private func matchesExistingFile(_ source: URL, _ destination: URL, expected: Item, old: Item) throws -> Bool {
+        guard !old.directory, old.bytes == expected.bytes else { return false }
+        let targetItem = try materialize(old, at: destination)
+        guard targetItem.device != expected.device || targetItem.inode != expected.inode else { return false }
+        // Use only the read access already available. Verify the open files
+        // and their path identities before accepting the two digests.
+        let x = XCTOpenReadOnly(source.path)
+        guard x >= 0 else { throw PathDiagnostic.system("读取来源文件", source.path, code: errno) }
+        defer { close(x) }
+        let y = XCTOpenReadOnly(destination.path)
+        guard y >= 0 else { throw PathDiagnostic.system("核对目标文件", destination.path, code: errno) }
+        defer { close(y) }
+        func verify(_ fd: Int32, _ item: Item) throws {
+            var info = stat()
+            guard fstat(fd, &info) == 0, XCTModeIsRegular(UInt32(info.st_mode)) != 0,
+                  info.st_dev == item.device, info.st_ino == item.inode, info.st_size == item.bytes else { throw MigrationFailure.changed }
+        }
+        try verify(x, expected); try verify(y, targetItem)
+        let lhs = try hash(x, output: nil, progress: { _ in })
+        let rhs = try hash(y, output: nil, progress: { _ in })
+        try checkItem(expected, at: source)
+        try checkItem(targetItem, at: destination)
+        return lhs.1 == expected.bytes && lhs == rhs
+    }
+
+    private enum CopyDecision { case install, keepIdentical }
+    private enum CopyOutcome { case cloned, copied, keptIdentical }
+    private func copyVerified(source: URL, destination: URL, expected: Item, temporary: URL, commit: () throws -> CopyDecision, progress: (Int64, Bool) throws -> Void) throws -> CopyOutcome {
         let sourceAttributes = try fm.attributesOfItem(atPath: source.path)
         guard sourceAttributes[.modificationDate] as? Date == expected.modified else { throw MigrationFailure.changed }
         let fd = XCTOpenReadOnly(source.path); guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }; defer { close(fd) }
@@ -652,11 +711,12 @@ public actor DirectMigrationService {
         guard lstat(temp.path, &existingTemp) != 0, errno == ENOENT else { throw MigrationFailure.conflict }
         let cloned = preferCloning && XCTCloneFile(fd, temp.path) == 0
         if !cloned { guard fm.createFile(atPath: temp.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) } }
-        defer { try? fm.removeItem(at: temp) }
+        var ownsTemporary = true
+        defer { if ownsTemporary { try? fm.removeItem(at: temp) } }
         // A successful fclonefileat creates an independent COW snapshot, not a hard link.
         // Do not reread both entire files after the filesystem has already cloned them.
         // Fresh copies rely on checked writes, fsync, byte count and source identity.
-        // Content hashing is reserved for ambiguous interrupted copies.
+        // Hash only for recovery or when a denied rename might be unnecessary.
         var writtenBytes: Int64?
         if !cloned {
             let output = try FileHandle(forWritingTo: temp)
@@ -677,10 +737,14 @@ public actor DirectMigrationService {
         if let writtenBytes { guard writtenBytes == before.st_size else { throw TransferError.corruptBackup } }
         try progress(expected.bytes * 2, cloned)
         try Task.checkCancellation()
-        try commit()
-        guard rename(temp.path, destination.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-        // Atomic per-file replacement; no preimage copy of the destination chat file.
-        return cloned
+        if try commit() == .keepIdentical {
+            try fm.removeItem(at: temp)
+            ownsTemporary = false
+            return .keptIdentical
+        }
+        guard rename(temp.path, destination.path) == 0 else { throw PathDiagnostic.system("安装目标文件", destination.path, code: errno) }
+        ownsTemporary = false
+        return cloned ? .cloned : .copied
     }
     private func expectedResult(source: Tree, target: Tree, mode: TransferMode) -> [String: Item] {
         var result = Dictionary(uniqueKeysWithValues: source.items.map { ($0.relative, $0) })
@@ -981,7 +1045,7 @@ public actor DirectMigrationService {
         try Self.guardMemoryPressure("大目录复制完成")
         if lstat(destination.path, &info) == 0 {
             guard rename(destination.path, backup.path) == 0 else {
-                throw PathDiagnostic.system("暂存原目标", destination.path, code: errno)
+                throw PathDiagnostic.stagingOriginal(destination.path, code: errno)
             }
         } else if errno != ENOENT {
             throw PathDiagnostic.system("检查目标路径", destination.path, code: errno)
@@ -1000,6 +1064,7 @@ public actor DirectMigrationService {
                         stagingRecordID: UUID? = nil, stagingRoot: URL? = nil,
                         diagnostic: @escaping @Sendable (String) -> Void = { _ in }, progress: @escaping @Sendable (BackupProgress) -> Void) async throws -> MigrationReceipt {
         guard allowOverwrite else { throw TransferError.unavailable }
+        let journalRoot = target.root.resolvingSymlinksInPath().standardizedFileURL
         let started = Date()
         var phase = "统计与准备"
         var phaseStart = started
@@ -1079,7 +1144,7 @@ public actor DirectMigrationService {
             receipt = saved; summary = plan.summary; sources = plan.sources; mode = summary.mode; mappings = summary.mappings
             targets = plan.targets
             try validate(source: source, target: target, mappings: mappings, allowMissingSource: true)
-            try recoverReplacement(id, targetRoot: target.root)
+            try recoverReplacement(id, targetRoot: journalRoot, mappings: mappings)
             if let path = try readTemporary(id) {
                 let temp = try PathSafety.potential(path, in: target.root, prepareAccess: prepareAccess)
                 guard temp.lastPathComponent.hasPrefix(".xct-" + id.uuidString + "-") else { throw MigrationFailure.changed }
@@ -1180,6 +1245,7 @@ public actor DirectMigrationService {
             if rootsOnly {
                 diagnostic("快速暂存 · 仅核对所选路径的类型、设备和文件身份，不逐项统计子文件")
             } else { progress(BackupProgress("复查所选数据", 0, summary.files, 0)) }
+            receipt.lastPathError = nil
             receipt.state = mode == .exchange ? "exchanging" : "transferring"; try persist(receipt)
             var lastReceiptSave = Date.distantPast
             var lastUIUpdate = Date.distantPast
@@ -1188,7 +1254,8 @@ public actor DirectMigrationService {
             var pendingCopyPath: String?
             var clonedFiles = 0
             var copiedFiles = 0
-            defer { diagnostic("复制路径统计 · 系统克隆 \(clonedFiles) 个 · 普通复制（大小及身份核对） \(copiedFiles) 个") }
+            var keptIdenticalFiles = 0
+            defer { diagnostic("复制路径统计 · 系统克隆 \(clonedFiles) 个 · 普通复制（大小及身份核对） \(copiedFiles) 个 · 内容一致保留目标 \(keptIdenticalFiles) 个") }
             func saveCopyProgress(force: Bool = false) throws {
                 if force || Date().timeIntervalSince(lastReceiptSave) >= 1 {
                     try persist(receipt); lastReceiptSave = Date()
@@ -1222,7 +1289,7 @@ public actor DirectMigrationService {
                     let progressTotal = summary.files
                     let progressBytes = receipt.completedBytes
                     try copyLargeReplacement(source: sourceBase, destination: targetBase, receiptID: receipt.id,
-                                             targetRoot: target.root) { message in
+                                             targetRoot: journalRoot) { message in
                         progress(BackupProgress(message, progressFiles, progressTotal, progressBytes))
                     }
                     let afterSource = try monitoredTree(root: source.root, relative: mapping.source, retainItems: false)
@@ -1291,9 +1358,9 @@ public actor DirectMigrationService {
                                 var info = stat()
                                 guard lstat(temporaryDirectory.path, &info) != 0, errno == ENOENT,
                                       lstat(backup.path, &info) != 0, errno == ENOENT else { throw MigrationFailure.conflict }
-                                try persistReplacement(receipt.id, temporary: temporaryDirectory, destination: destination, backup: backup, targetRoot: target.root)
+                                try persistReplacement(receipt.id, temporary: temporaryDirectory, destination: destination, backup: backup, targetRoot: journalRoot)
                                 try fm.createDirectory(at: temporaryDirectory, withIntermediateDirectories: false)
-                                guard rename(destination.path, backup.path) == 0 else { throw PathDiagnostic.system("暂存原目标", destination.path, code: errno) }
+                                guard rename(destination.path, backup.path) == 0 else { throw PathDiagnostic.stagingOriginal(destination.path, code: errno) }
                                 guard rename(temporaryDirectory.path, destination.path) == 0 else { throw PathDiagnostic.system("安装目标目录", destination.path, code: errno) }
                                 try fm.removeItem(at: backup)
                                 try persistTemporary(receipt.id, path: nil)
@@ -1306,14 +1373,14 @@ public actor DirectMigrationService {
                             let exactItem = try materialize(item, at: file)
                             let done = receipt.completedBytes; let count = receipt.completedFiles
                             let old = original[item.relative]
-                            if resuming != nil, old?.directory == false, old?.bytes == item.bytes, try equalContents(file, destination) {
+                            if resuming != nil, let old, try matchesExistingFile(file, destination, expected: exactItem, old: old) {
                                 receipt.completedFiles += 1; receipt.completedBytes += item.bytes; try saveCopyProgress()
                                 progress(BackupProgress("已核验并跳过完成文件", receipt.completedFiles, summary.files, receipt.completedBytes,
                                     fraction: summary.bytes > 0 ? min(0.98, Double(receipt.completedBytes) / Double(summary.bytes)) : nil))
                                 return
                             }
                             let temporary = destination.deletingLastPathComponent().appendingPathComponent(".xct-" + receipt.id.uuidString + "-copy.partial")
-                            let relativeTemporary = String(temporary.path.dropFirst(target.root.path.count + 1))
+                            let relativeTemporary = try journalRelativePath(temporary.path, root: journalRoot)
                             // A serial copy reuses one temporary name per directory. Commit its
                             // recovery location before use, once per directory rather than per file.
                             if pendingCopyPath != relativeTemporary {
@@ -1321,28 +1388,44 @@ public actor DirectMigrationService {
                                 pendingCopyPath = relativeTemporary
                             }
                             var pendingBackup: URL?
-                            let cloned = try copyVerified(source: file, destination: destination, expected: exactItem, temporary: temporary, commit: {
+                            let outcome = try copyVerified(source: file, destination: destination, expected: exactItem, temporary: temporary, commit: {
                                 try self.checkItem(old, at: destination)
                                 if let old {
                                     // Recheck a directory's complete preimage before moving it
                                     // aside. The backup rename itself is atomic and journaled.
                                     if old.directory {
-                                    let oldTree = try self.tree(root: target.root, relative: mapping.target + (item.relative.isEmpty ? "" : "/" + item.relative))
-                                    let prefix = item.relative.isEmpty ? "" : item.relative + "/"
-                                    let baseline = targets[index].items.filter { $0.relative == item.relative || $0.relative.hasPrefix(prefix) }.map { entry -> Item in
-                                        var e = entry; e.relative = e.relative == item.relative ? "" : String(e.relative.dropFirst(prefix.count)); return e
-                                    }
-                                    guard self.sameShape(oldTree, Tree(items: baseline)) else { throw MigrationFailure.changed }
+                                        let oldTree = try self.tree(root: target.root, relative: mapping.target + (item.relative.isEmpty ? "" : "/" + item.relative))
+                                        let prefix = item.relative.isEmpty ? "" : item.relative + "/"
+                                        let baseline = targets[index].items.filter { $0.relative == item.relative || $0.relative.hasPrefix(prefix) }.map { entry -> Item in
+                                            var e = entry; e.relative = e.relative == item.relative ? "" : String(e.relative.dropFirst(prefix.count)); return e
+                                        }
+                                        guard self.sameShape(oldTree, Tree(items: baseline)) else { throw MigrationFailure.changed }
                                     }
                                     let backup = destination.deletingLastPathComponent().appendingPathComponent(".xct-" + receipt.id.uuidString + "-replace.backup")
                                     var backupInfo = stat()
                                     guard lstat(backup.path, &backupInfo) != 0, errno == ENOENT else { throw MigrationFailure.conflict }
-                                    try self.persistReplacement(receipt.id, temporary: temporary, destination: destination, backup: backup, targetRoot: target.root)
+                                    try self.persistReplacement(receipt.id, temporary: temporary, destination: destination, backup: backup, targetRoot: journalRoot)
                                     guard rename(destination.path, backup.path) == 0 else {
-                                        throw PathDiagnostic.system("暂存原目标", destination.path, code: errno)
+                                        let code = errno
+                                        guard (code == EPERM || code == EACCES), !old.directory else {
+                                            throw PathDiagnostic.stagingOriginal(destination.path, code: code)
+                                        }
+                                        let identical: Bool
+                                        do {
+                                            identical = try self.matchesExistingFile(file, destination, expected: exactItem, old: old)
+                                        } catch is CancellationError { throw CancellationError() }
+                                        catch {
+                                            throw PathDiagnostic.stagingOriginal(destination.path, code: code, detail: "无法确认两边文件内容一致")
+                                        }
+                                        guard identical else {
+                                            throw PathDiagnostic.stagingOriginal(destination.path, code: code, detail: "目标与来源内容不同，或两者指向同一个文件")
+                                        }
+                                        try Task.checkCancellation()
+                                        return .keepIdentical
                                     }
                                     pendingBackup = backup
                                 }
+                                return .install
                             }) { bytes, cloned in
                                 let now = Date()
                                 if now.timeIntervalSince(lastSpaceCheck) >= 1 {
@@ -1364,11 +1447,15 @@ public actor DirectMigrationService {
                             // A replacement uses the same journal for its preimage.
                             // Otherwise keep the reusable temp path recorded until this
                             // directory finishes; clearing it per file doubled fsyncs.
-                            if pendingBackup != nil {
+                            if pendingBackup != nil || outcome == .keptIdentical {
                                 try persistTemporary(receipt.id, path: nil)
                                 pendingCopyPath = nil
                             }
-                            if cloned { clonedFiles += 1 } else { copiedFiles += 1 }
+                            switch outcome {
+                            case .cloned: clonedFiles += 1
+                            case .copied: copiedFiles += 1
+                            case .keptIdentical: keptIdenticalFiles += 1
+                            }
                             // Keep the last pending path until the next file; after rename it no longer
                             // exists. Resume already handles ENOENT and rechecks actual file contents.
                             if old?.directory == true { replacedDirectories.insert(item.relative) }
@@ -1405,6 +1492,7 @@ public actor DirectMigrationService {
             diagnostic("迁移停止阶段 · \(phase) · \(String(describing: error))")
             finishPhase()
             receipt.state = error is CancellationError ? "cancelledPartial" : "failedPartial"
+            receipt.lastPathError = error as? PathDiagnostic
             try? persist(receipt); throw error
         }
     }

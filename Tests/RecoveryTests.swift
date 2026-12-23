@@ -17,6 +17,84 @@ final class RecoveryTests: XCTestCase {
         return result
     }
     func put(_ a: AppInstance, _ path: String, _ text: String) throws { let p = a.root.appendingPathComponent(path); try FileManager.default.createDirectory(at: p.deletingLastPathComponent(), withIntermediateDirectories: true); try Data(text.utf8).write(to: p) }
+    func testIdenticalReadOnlyTargetDoesNotBlockNextMapping() async throws {
+        let a = try app("source"), b = try app("target")
+        let path = "Library/Updates/config_arm64.data"
+        try put(a, path, "same bytes"); try put(b, path, "same bytes")
+        try put(a, "Documents/chat.db", "next mapping")
+        let file = b.root.appendingPathComponent(path)
+        let fm = FileManager.default
+        try fm.setAttributes([.immutable: true], ofItemAtPath: file.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: file.path) }
+        let before = try fm.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
+        let service = DirectMigrationService(store: root.appendingPathComponent("Tasks"))
+        let receipt = try await service.migrate(source: a, target: b,
+            mappings: ["Library", "Documents"].map { DirectoryMapping(source: $0, target: $0) },
+            mode: .replace, keepSource: true, preferences: PreferencesService(store: root.appendingPathComponent("Copies")),
+            systemVersion: "test", deviceModel: "test", allowOverwrite: true, progress: { _ in })
+        XCTAssertEqual(receipt.state, "filesVerified")
+        XCTAssertEqual(receipt.completedFiles, 2)
+        XCTAssertEqual(receipt.completedBytes, receipt.bytes)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber, before)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: file.deletingLastPathComponent().path), [file.lastPathComponent])
+        XCTAssertEqual(try Data(contentsOf: b.root.appendingPathComponent("Documents/chat.db")), Data("next mapping".utf8))
+    }
+
+    func testDifferentReadOnlyTargetPreservesBothFilesAndCanResume() async throws {
+        let a = try app("source"), realTarget = try app("target")
+        var b = realTarget
+        b.root = root.appendingPathComponent("target-alias")
+        try FileManager.default.createSymbolicLink(at: b.root, withDestinationURL: realTarget.root)
+        let path = "Library/Updates/config_arm64.data"
+        try put(a, path, "new"); try put(b, path, "old")
+        try put(b, "Library/keep-until-complete", "keep")
+        let file = b.root.appendingPathComponent(path)
+        let fm = FileManager.default
+        try fm.setAttributes([.immutable: true], ofItemAtPath: file.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: file.path) }
+        let location = root.appendingPathComponent("Tasks"), prefs = PreferencesService(store: root.appendingPathComponent("Copies"))
+        let service = DirectMigrationService(store: location)
+        do {
+            _ = try await service.migrate(source: a, target: b, mappings: [DirectoryMapping(source: "Library", target: "Library")],
+                mode: .replace, keepSource: true, preferences: prefs, systemVersion: "test", deviceModel: "test", allowOverwrite: true, progress: { _ in })
+            XCTFail("must stop on a denied replacement with different bytes")
+        } catch let error as PathDiagnostic {
+            XCTAssertEqual(error.code, EPERM)
+            XCTAssertTrue(error.reason.contains("重命名"))
+            XCTAssertFalse(error.reason.contains("App Group"))
+            XCTAssertTrue(error.path.hasSuffix(path))
+        }
+        let history = try await service.history(), receipt = try XCTUnwrap(history.first)
+        XCTAssertEqual(receipt.state, "failedPartial")
+        XCTAssertEqual(receipt.lastPathError?.code, EPERM)
+        XCTAssertEqual(receipt.lastPathError?.path.hasSuffix(path), true)
+        XCTAssertEqual(receipt.completedFiles, 0)
+        XCTAssertEqual(try Data(contentsOf: file), Data("old".utf8))
+        XCTAssertEqual(try Data(contentsOf: a.root.appendingPathComponent(path)), Data("new".utf8))
+        XCTAssertTrue(fm.fileExists(atPath: b.root.appendingPathComponent("Library/keep-until-complete").path))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: file.deletingLastPathComponent().path), [file.lastPathComponent])
+        let journal = location.appendingPathComponent("Plans/" + receipt.id.uuidString + ".pending")
+        let names = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: journal))
+        XCTAssertEqual(names["destination"], path)
+        XCTAssertTrue(names.values.allSatisfy { $0.hasPrefix("Library/Updates/") })
+        // Model the absolute-path pending journal produced by Build 32. A
+        // different container must never be accepted as an alias of this task.
+        let outside = root.appendingPathComponent("target-other")
+        let bad = names.mapValues { outside.appendingPathComponent($0).path }
+        try JSONEncoder().encode(bad).write(to: journal, options: .atomic)
+        do {
+            _ = try await service.resume(receipt.id, source: a, target: realTarget, preferences: prefs, progress: { _ in })
+            XCTFail("must reject a journal pointing outside the selected target")
+        } catch TransferError.invalidPath {}
+        let legacy = names.mapValues { realTarget.root.resolvingSymlinksInPath().standardizedFileURL.appendingPathComponent($0).path }
+        try JSONEncoder().encode(legacy).write(to: journal, options: .atomic)
+        try fm.setAttributes([.immutable: false], ofItemAtPath: file.path)
+        let result = try await DirectMigrationService(store: location).resume(receipt.id, source: a, target: realTarget, preferences: prefs, progress: { _ in })
+        XCTAssertEqual(result.state, "filesVerified")
+        XCTAssertNil(result.lastPathError)
+        XCTAssertEqual(try Data(contentsOf: file), Data("new".utf8))
+    }
+
     func testInterruptedCopyResumesAndRejectsExternalTargetChange() async throws {
         for mode in [TransferMode.replace, .merge] {
             let a = try app("a-" + mode.rawValue), b = try app("b-" + mode.rawValue)
